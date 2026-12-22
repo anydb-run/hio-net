@@ -44,7 +44,3 @@ codegen-units = 1
 incremental = false
 strip = "none"
 panic = "unwind"
-
-[workspace.dependencies.hio]
-path = ".."
-version = "0.2.4"
