@@ -1,0 +1,95 @@
+# Cross-core synchronization primitives are banned workspace-wide.
+#
+# The runtime is thread-per-core: owners never share memory, so `Arc`, `Weak`,
+# locks and atomics must not reach the hot path. Only the packages that own an
+# out-of-core boundary override this file next to their own `Cargo.toml`,
+# exempting those primitives only: `hio_queue`, `hio_chan`, `hio_uring`,
+# `hio_win` and `hio_mesh` (shared kernels), `hio_bare` (IRQ-safe atomics and Arc) and
+# `hio_bench` (loopback server threads).
+# A single item that needs one primitive for a documented, narrow boundary (the
+# mock's `Send` unbound handle) keeps these rules and exempts that item with
+# `#[expect(clippy::disallowed_types, reason = "...")]`, instead of widening the
+# exemption to its whole crate.
+#
+# Standard hash maps, hash sets and hashers are banned in every package, core
+# crossing or not: use `ihash::{HashMap, HashSet}` with `HashMapExt` /
+# `HashSetExt`, and `ihash::IHasher` for hashing.
+#
+# Both the `std` and the canonical `alloc`/`core` spellings are listed because
+# a resolved type may be reported under either path.
+disallowed-types = [
+  "std::sync::Arc",
+  "alloc::sync::Arc",
+  "std::sync::Weak",
+  "alloc::sync::Weak",
+  "std::sync::Mutex",
+  "std::sync::RwLock",
+
+  "std::sync::atomic::Atomic",
+  "std::sync::atomic::AtomicBool",
+  "std::sync::atomic::AtomicI8",
+  "std::sync::atomic::AtomicI16",
+  "std::sync::atomic::AtomicI32",
+  "std::sync::atomic::AtomicI64",
+  { path = "std::sync::atomic::AtomicI128", allow-invalid = true },
+  "std::sync::atomic::AtomicIsize",
+  "std::sync::atomic::AtomicPtr",
+  "std::sync::atomic::AtomicU8",
+  "std::sync::atomic::AtomicU16",
+  "std::sync::atomic::AtomicU32",
+  "std::sync::atomic::AtomicU64",
+  { path = "std::sync::atomic::AtomicU128", allow-invalid = true },
+  "std::sync::atomic::AtomicUsize",
+
+  "core::sync::atomic::Atomic",
+  "core::sync::atomic::AtomicBool",
+  "core::sync::atomic::AtomicI8",
+  "core::sync::atomic::AtomicI16",
+  "core::sync::atomic::AtomicI32",
+  "core::sync::atomic::AtomicI64",
+  { path = "core::sync::atomic::AtomicI128", allow-invalid = true },
+  "core::sync::atomic::AtomicIsize",
+  "core::sync::atomic::AtomicPtr",
+  "core::sync::atomic::AtomicU8",
+  "core::sync::atomic::AtomicU16",
+  "core::sync::atomic::AtomicU32",
+  "core::sync::atomic::AtomicU64",
+  { path = "core::sync::atomic::AtomicU128", allow-invalid = true },
+  "core::sync::atomic::AtomicUsize",
+
+  { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
+  { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },
+  { path = "std::collections::hash_map::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::hash::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::collections::hash_map::DefaultHasher", reason = "use ihash::IHasher instead" },
+  { path = "std::hash::DefaultHasher", reason = "use ihash::IHasher instead" }
+]
+
+# Runtime-facing code must not create threads or processes behind the
+# executor's back, and must not introduce a second cross-core channel or
+# condition variable beside the hio primitives.
+disallowed-methods = [
+  { path = "std::thread::spawn", reason = "use hio_exec / BlockingPool instead" },
+  { path = "std::thread::Builder::spawn", reason = "use hio_exec / BlockingPool instead" },
+  { path = "std::thread::Builder::spawn_unchecked", reason = "use hio_exec / BlockingPool instead" },
+  { path = "std::thread::Builder::spawn_scoped", reason = "use hio_exec / BlockingPool instead" },
+  { path = "std::process::Command::new", reason = "use hio_trait::ProcSpawnDriver instead" },
+  { path = "std::sync::mpsc::channel", reason = "use hio_chan instead" },
+  { path = "std::sync::mpsc::sync_channel", reason = "use hio_chan instead" },
+  { path = "std::sync::Condvar::new", reason = "use hio_sync instead" }
+]
+
+# Library code never writes to the process standard streams directly; the
+# binary or test harness owns that output. `dbg!` is a debugging leftover.
+disallowed-macros = [
+  { path = "std::dbg", reason = "remove before landing" },
+  { path = "std::println", reason = "library code must not write to stdout" },
+  { path = "std::eprintln", reason = "library code must not write to stderr" }
+]
+
+too-many-arguments-threshold = 6
+type-complexity-threshold = 150
+large-error-threshold = 96
+trivial-copy-size-limit = 16
+pass-by-value-size-limit = 128
+upper-case-acronyms-aggressive = true

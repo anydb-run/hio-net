@@ -1,0 +1,16 @@
+set -x
+cargo +nightly fmt --check || true
+# Only stage what this formatter rewrote. `git add -u` would stage every tracked
+# change in the worktree, which silently folds an unfinished experiment left by
+# another checkout or session into an unrelated commit: the staged change and
+# the commit message then disagree, and the experiment looks committed.
+dirty_li=$(mktemp)
+git diff --name-only > "$dirty_li"
+bun fmt --write
+command -v codegraph >/dev/null 2>&1 && codegraph sync || true
+# `-v` keeps files that were already dirty before the formatter ran out of the
+# staged set, so a pre-existing edit stays an explicit `git add` by its author.
+git diff --name-only | grep -vxF -f "$dirty_li" | while read -r path; do
+  git add -- "$path"
+done
+rm -f "$dirty_li"

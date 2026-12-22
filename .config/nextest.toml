@@ -1,0 +1,8 @@
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 1 }
+
+[profile.ci]
+# `slow-timeout` is looked up as one setting, so `terminate-after` from
+# `default` is not inherited here. Without it a hung test would only stop at
+# the CI job timeout; 4 periods = 20 minutes per test.
+slow-timeout = { period = "300s", terminate-after = 4 }

@@ -1,0 +1,69 @@
+
+[package]
+version = "0.2.0"
+readme = "README.md"
+name = "hio_udp"
+description = "UDP socket and batch datagram layer for hio: contiguous port pools, connected sockets, 64-datagram batches, GSO/GRO/ECN tuning and a non-blocking fast path"
+keywords = ["udp", "socket", "gso", "batch", "networking"]
+categories = ["network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+thiserror = "2.0.21"
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.4"
+
+[dependencies.hio_net]
+path = "../net"
+version = "0.2.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[dev-dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.3"
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.1"
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.2"
+features = ["udp"]
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.1"
+features = ["udp"]
+
+[target."cfg(target_os = \"windows\")".dev-dependencies.hio_win]
+path = "../../driver/win"
+version = "0.2.1"
+features = ["udp"]

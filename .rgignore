@@ -1,0 +1,5 @@
+# Keep ripgrep in sync with codegraph.json:
+# skip generated translation trees, but keep the zh variants searchable.
+**/i18n/*/
+!**/i18n/zh*
+**/i18n/zh-TW/

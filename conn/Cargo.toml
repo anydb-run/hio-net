@@ -1,0 +1,101 @@
+
+[package]
+name = "hio_conn"
+version = "0.1.2"
+readme = "README.md"
+description = "Protocol-agnostic framed stream, three-tier idle connection dehydration pool, listener/dialer, dynamic TLS slot, and per-core server driver for hio"
+keywords = ["network", "framed", "idle-pool", "tls", "per-core"]
+categories = ["asynchronous", "network-programming"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ihash = "0.3.0"
+log = "0.4.35"
+thiserror = "2.0.21"
+
+[dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.4"
+
+[dependencies.hio_cert]
+path = "../../tls/cert"
+version = "0.2.2"
+
+[dependencies.hio_cert_trait]
+path = "../../tls/cert_trait"
+version = "0.1.1"
+
+[dependencies.hio_dns]
+path = "../dns"
+version = "0.2.2"
+features = ["tcp"]
+
+[dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.4"
+features = ["std"]
+
+[dependencies.hio_mesh]
+path = "../../core/mesh"
+version = "0.2.1"
+
+[dependencies.hio_net]
+path = "../net"
+version = "0.2.0"
+features = ["std"]
+
+[dependencies.hio_signal]
+path = "../../driver/signal"
+version = "0.2.0"
+
+[dependencies.hio_slab]
+path = "../../core/slab"
+version = "0.2.2"
+
+[dependencies.hio_sync]
+path = "../../core/sync"
+version = "0.2.2"
+features = ["hio_exec"]
+
+[dependencies.hio_tcp]
+path = "../tcp"
+version = "0.2.1"
+features = ["idle"]
+
+[dependencies.hio_tls]
+path = "../../tls/tls"
+version = "0.2.0"
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[dependencies.hio_uds]
+path = "../uds"
+version = "0.2.0"
+
+[dev-dependencies]
+hio_mock = { version = "0.2.1", path = "../../core/mock", features = ["idle"] }
+hio_test_support = { version = "0.1.0", path = "../../core/test/test_support" }
+
+[[bench]]
+name = "conn"
+harness = false

@@ -1,0 +1,570 @@
+//! Integration and edge-case tests for `hio_conn`.
+
+use core::{
+  cell::{Cell, RefCell},
+  time::Duration,
+};
+use std::{rc::Rc, thread};
+
+use hio_buf::{ReadRentExt, WriteRentExt};
+use hio_cert::CertStoreCfg;
+use hio_cert_trait::CertLoader;
+use hio_conn::{
+  CancelMsg, CoreCfg, CoreHook, CoreServer, DehydratedOverlay, Error, FRAME_HEAD_MAX, FrameCfg,
+  FrameCodec, FrameHead, FramedStream, HandshakeOutcome, IDLE_SLOT_META_BYTE, IdleConnPool,
+  IdleParkReq, IdleSession, IdleTls, InlineOutcome, IoStream, ListenerCfg, NetListener,
+  OverlayReader, OverlayWriter, ProtocolServer, RawConn, Result, ResumedConn, RunOutcome, Shutdown,
+  TlsSource, TlsSourceTable, decode_be_u32,
+};
+use hio_exec::{Executor, sleep, spawn_local};
+use hio_mesh::inbox_channel;
+use hio_mock::MockDriver;
+use hio_net::NetCore;
+use hio_sync::{AbortSource, AbortToken};
+use hio_tcp::TcpStream;
+use hio_trait::{DriverCfg, IdleEvent};
+
+/// Test codec: `[tag: u8][total_len: be u32][body...]`.
+struct TestCodec;
+
+impl FrameCodec for TestCodec {
+  const HEAD_LEN: usize = 5;
+
+  fn parse(head: &[u8], max_frame: usize) -> Result<FrameHead> {
+    let total = decode_be_u32(Some(head), 1)? as usize;
+    if total < Self::HEAD_LEN {
+      return Err(Error::FrameLength {
+        len: total,
+        min: Self::HEAD_LEN,
+      });
+    }
+    if total > max_frame {
+      return Err(Error::FrameTooLarge {
+        len: total,
+        limit: max_frame,
+      });
+    }
+    Ok(FrameHead {
+      tag: head[0],
+      total,
+      body_at: 5,
+    })
+  }
+
+  fn encode(tag: u8, body_len: usize, head: &mut [u8; FRAME_HEAD_MAX]) {
+    head[0] = tag;
+    let total = (body_len + Self::HEAD_LEN) as u32;
+    head[1..5].copy_from_slice(&total.to_be_bytes());
+  }
+}
+
+struct TestSession {
+  timeout_ms: u64,
+  user_id: u32,
+  db_name: String,
+  rehydrated_cnt: usize,
+}
+
+impl IdleSession for TestSession {
+  fn idle_timeout_ms(&self) -> u64 {
+    self.timeout_ms
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    let mut w = OverlayWriter::with_capacity(64);
+    w.push_u32(self.user_id);
+    w.push_str(&self.db_name).ok()?;
+    Some(w.finish_reuse())
+  }
+
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> Result<()> {
+    let mut r = OverlayReader::new(payload);
+    self.user_id = r.u32()?;
+    self.db_name = r.str()?.to_owned();
+    if !r.is_empty() {
+      return Err(Error::State("trailing overlay bytes"));
+    }
+    self.rehydrated_cnt += 1;
+    Ok(())
+  }
+}
+
+#[test]
+fn overlay_codec_roundtrip_and_errors() {
+  let mut w = OverlayWriter::with_capacity(64);
+  w.push_u8(7);
+  w.push_u16(5432);
+  w.push_u32(42);
+  w.push_u64(0xDEAD_BEEF_CAFE_BABE);
+  w.push_str("analytics").expect("str");
+  w.push_slice(b"\x01\x02\x03").expect("slice");
+  assert!(!w.is_empty());
+  let overlay = w.finish_reuse();
+  assert!(w.is_empty());
+
+  let mut r = OverlayReader::new(&overlay.payload);
+  assert_eq!(r.u8().expect("u8"), 7);
+  assert_eq!(r.u16().expect("u16"), 5432);
+  assert_eq!(r.u32().expect("u32"), 42);
+  assert_eq!(r.u64().expect("u64"), 0xDEAD_BEEF_CAFE_BABE);
+  assert_eq!(r.str().expect("str"), "analytics");
+  assert_eq!(r.slice().expect("slice"), b"\x01\x02\x03");
+  assert!(r.is_empty());
+  assert!(matches!(r.u8(), Err(Error::State(_))));
+
+  let builder = OverlayWriter::new().u8(1).str("hi").expect("str").finish();
+  let mut r2 = OverlayReader::new(&builder.payload);
+  assert_eq!(r2.u8().expect("u8"), 1);
+  assert_eq!(r2.str().expect("str"), "hi");
+
+  let invalid_utf8 = OverlayWriter::new()
+    .slice(&[0xff, 0xfe])
+    .expect("slice")
+    .finish();
+  let mut r3 = OverlayReader::new(&invalid_utf8.payload);
+  assert!(matches!(r3.str(), Err(Error::State(_))));
+}
+
+#[test]
+fn framed_stream_roundtrip_prelude_idle_and_limits() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let pool = core.shared_pool();
+    let (client_sock, server_sock) = driver.tcp_pair().expect("tcp_pair");
+    let client_tcp = TcpStream::from_raw_sock(core.clone(), client_sock);
+    let server_tcp = TcpStream::from_raw_sock(core, server_sock);
+
+    let cfg = FrameCfg {
+      read_chunk: 64,
+      flush_threshold: 256,
+      max_frame: 1024,
+      idle_timeout: Some(Duration::from_millis(500)),
+    };
+    let mut tx_ch: FramedStream<IoStream<MockDriver>, TestCodec> =
+      FramedStream::with_pool(IoStream::Tcp(client_tcp), cfg, Rc::clone(&pool));
+    let mut rx_ch: FramedStream<IoStream<MockDriver>, TestCodec> = FramedStream::with_prelude(
+      IoStream::Tcp(server_tcp),
+      cfg,
+      Rc::clone(&pool),
+      b"P\0\0\0\x07ok",
+    );
+
+    let first = rx_ch.read_frame().await.expect("prelude").expect("frame");
+    assert_eq!(first.tag, b'P');
+    assert_eq!(first.body, b"ok");
+
+    tx_ch.push_frame(b'A', b"hello").expect("push");
+    tx_ch.write_frame(b'B', b"world!").await.expect("write");
+    tx_ch.flush().await.expect("flush");
+
+    let f1 = rx_ch.read_frame().await.expect("f1").expect("frame");
+    assert_eq!(f1.tag, b'A');
+    assert_eq!(f1.body, b"hello");
+
+    let f2 = rx_ch.read_frame().await.expect("f2").expect("frame");
+    assert_eq!(f2.tag, b'B');
+    assert_eq!(f2.body, b"world!");
+
+    assert!(matches!(
+      tx_ch.push_frame(b'X', &[0_u8; 2000]),
+      Err(Error::FrameTooLarge { .. })
+    ));
+
+    let idle = rx_ch.into_idle().expect("into_idle");
+    let mut rebuilt: FramedStream<IoStream<MockDriver>, TestCodec> =
+      FramedStream::from_idle_prefixed(idle, b"Q\0\0\0\x09ping");
+    let f3 = rebuilt
+      .read_frame()
+      .await
+      .expect("prefixed")
+      .expect("frame");
+    assert_eq!(f3.tag, b'Q');
+    assert_eq!(f3.body, b"ping");
+
+    drop(tx_ch);
+    assert!(rebuilt.read_frame().await.expect("eof").is_none());
+  });
+}
+
+#[test]
+fn idle_conn_pool_park_inline_deep_sleep_expiry_and_hup() {
+  const { assert!(IDLE_SLOT_META_BYTE <= 112) };
+
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let mut pool =
+      IdleConnPool::<MockDriver, TestSession>::new(core.clone(), Duration::from_millis(50), 16)
+        .expect("pool");
+
+    let (client_sock, server_sock) = driver.tcp_pair().expect("tcp_pair");
+    let mut client_raw = TcpStream::from_raw_sock(core.clone(), client_sock);
+    let server_raw = TcpStream::from_raw_sock(core.clone(), server_sock);
+    let abort_src = AbortSource::new();
+    let k1 = pool
+      .park_keyed(
+        1,
+        IdleParkReq {
+          io: server_raw,
+          tls: IdleTls::Plain,
+          abort: abort_src.token(),
+          session: TestSession {
+            timeout_ms: 5_000,
+            user_id: 99,
+            db_name: "db1".to_owned(),
+            rehydrated_cnt: 0,
+          },
+          deep_delay_ms: 60_000,
+        },
+      )
+      .expect("park k1");
+    assert_eq!(pool.len(), 1);
+    assert!(pool.overlay_byte() > 0);
+
+    let (wres, _) = client_raw.write_all(b"PING".to_vec()).await;
+    wres.expect("write PING");
+    let mut rx_buf = [0_u8; 16];
+    assert_eq!(pool.try_recv(k1, &mut rx_buf).expect("try_recv"), 4);
+    assert_eq!(&rx_buf[..4], b"PING");
+    assert_eq!(pool.try_send(k1, b"PONG").expect("try_send"), 4);
+    pool.rearm(k1).expect("rearm");
+
+    let (rres, pong) = client_raw.read_exact(vec![0_u8; 4]).await;
+    rres.expect("read PONG");
+    assert_eq!(&pong, b"PONG");
+
+    let resumed = pool.resume_event(IdleEvent {
+      key: k1,
+      hup: false,
+    });
+    match resumed.take {
+      Some(hio_conn::IdleTake::Resumed(conn)) => {
+        assert_eq!(conn.id, 1);
+        assert_eq!(conn.session.user_id, 99);
+        assert_eq!(conn.session.db_name, "db1");
+        assert_eq!(conn.session.rehydrated_cnt, 1);
+      }
+      _ => panic!("expected resumed connection"),
+    }
+    assert!(pool.is_empty());
+
+    let (_c2, s2) = driver.tcp_pair().expect("tcp_pair 2");
+    let (_c3, s3) = driver.tcp_pair().expect("tcp_pair 3");
+    let (_c4, s4) = driver.tcp_pair().expect("tcp_pair 4");
+    let k_deep = pool
+      .park_keyed(
+        2,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core.clone(), s2),
+          tls: IdleTls::Plain,
+          abort: abort_src.token(),
+          session: TestSession {
+            timeout_ms: 5_000,
+            user_id: 202,
+            db_name: "deep_db".to_owned(),
+            rehydrated_cnt: 0,
+          },
+          deep_delay_ms: 15,
+        },
+      )
+      .expect("park deep");
+    let k_exp = pool
+      .park_keyed(
+        3,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core.clone(), s3),
+          tls: IdleTls::Plain,
+          abort: abort_src.token(),
+          session: TestSession {
+            timeout_ms: 20,
+            user_id: 303,
+            db_name: "exp_db".to_owned(),
+            rehydrated_cnt: 0,
+          },
+          deep_delay_ms: 0,
+        },
+      )
+      .expect("park exp");
+    let k_hup = pool
+      .park_keyed(
+        4,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core.clone(), s4),
+          tls: IdleTls::Plain,
+          abort: abort_src.token(),
+          session: TestSession {
+            timeout_ms: 5_000,
+            user_id: 404,
+            db_name: "hup_db".to_owned(),
+            rehydrated_cnt: 0,
+          },
+          deep_delay_ms: 0,
+        },
+      )
+      .expect("park hup");
+
+    let hup_res = pool.resume_event(IdleEvent {
+      key: k_hup,
+      hup: true,
+    });
+    assert!(matches!(hup_res.take, Some(hio_conn::IdleTake::Closed(4))));
+
+    let slots = pool.slot_handle();
+    assert_eq!(slots.count_where(|slot| slot.session.user_id == 202), 1);
+
+    thread::sleep(Duration::from_millis(40));
+    let sweep = pool.sweep();
+    assert_eq!(sweep.expired_li.len(), 1);
+    assert_eq!(sweep.expired_li[0].id, 3);
+
+    assert_eq!(slots.abort_where(|slot| slot.session.user_id == 202), 1);
+    let sweep2 = pool.sweep();
+    assert_eq!(sweep2.resumed_li.len(), 1);
+    assert_eq!(sweep2.resumed_li[0].id, 2);
+    assert_eq!(sweep2.resumed_li[0].session.db_name, "deep_db");
+    assert_eq!(sweep2.resumed_li[0].session.rehydrated_cnt, 1);
+
+    let _ = k_deep;
+    let _ = k_exp;
+    pool.reclaim_idle();
+    assert_eq!(pool.len(), 0);
+  });
+}
+
+#[test]
+fn tls_source_table_matching_and_shutdown_child() {
+  let table = TlsSourceTable::new();
+  let cert = vec![1_u8, 2, 3];
+  let key = vec![4_u8, 5, 6];
+  table.insert("API.Example.COM", TlsSource::der(cert.clone(), key.clone()));
+  table.insert(
+    "*.wild.example.com",
+    TlsSource::der(cert.clone(), key.clone()),
+  );
+  table.set_default(TlsSource::der(cert, key));
+
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(driver);
+  exec.block_on(async move {
+    let res = CertLoader::load(&table, Some("api.example.com"))
+      .await
+      .expect("load exact");
+    assert!(res.is_some());
+    assert_eq!(table.load_cnt(), 1);
+    assert!(
+      CertLoader::load(&table, Some("a.wild.example.com"))
+        .await
+        .expect("load wild")
+        .is_some()
+    );
+    assert!(
+      CertLoader::load(&table, None)
+        .await
+        .expect("load default")
+        .is_some()
+    );
+    assert_eq!(table.load_cnt(), 3);
+
+    let _ = CertStoreCfg::default();
+
+    let parent = Shutdown::new();
+    let child = parent.child();
+    assert!(!parent.hit());
+    assert!(!child.hit());
+    parent.trigger();
+    assert!(parent.hit());
+    child.wait().await;
+    assert!(child.hit());
+  });
+}
+
+struct EchoProtocol {
+  inline_cnt: Rc<Cell<u32>>,
+  cancel_hit: Rc<Cell<u32>>,
+}
+
+struct EchoSession {
+  tag: u8,
+}
+
+impl IdleSession for EchoSession {
+  fn idle_timeout_ms(&self) -> u64 {
+    10_000
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    Some(OverlayWriter::with_capacity(4).u8(self.tag).finish())
+  }
+
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> Result<()> {
+    let mut r = OverlayReader::new(payload);
+    self.tag = r.u8()?;
+    Ok(())
+  }
+}
+
+impl ProtocolServer<MockDriver> for EchoProtocol {
+  type Conn = TcpStream<MockDriver>;
+  type Idle = EchoSession;
+
+  async fn handshake(
+    &self,
+    raw: RawConn<MockDriver>,
+    _abort: AbortToken,
+  ) -> Result<HandshakeOutcome<Self::Conn>> {
+    match raw {
+      RawConn::Tcp(io, _) => Ok(HandshakeOutcome::Conn(io)),
+      RawConn::Uds(_) => Err(Error::NotTcp),
+    }
+  }
+
+  async fn run_active(
+    &self,
+    conn: Self::Conn,
+    _abort: AbortToken,
+    _idle_park_delay: Duration,
+  ) -> RunOutcome<MockDriver, Self::Idle> {
+    RunOutcome::Idle(Box::new(IdleParkReq {
+      io: conn,
+      tls: IdleTls::Plain,
+      abort: AbortSource::new().token(),
+      session: EchoSession { tag: 9 },
+      deep_delay_ms: 0,
+    }))
+  }
+
+  async fn resume(
+    &self,
+    mut idle: ResumedConn<MockDriver, Self::Idle>,
+    _abort: AbortToken,
+  ) -> Result<Self::Conn> {
+    if !idle.rx_prefix.is_empty() {
+      let (res, _) = idle.io.write_all(idle.rx_prefix).await;
+      res?;
+    }
+    Ok(idle.io)
+  }
+
+  fn try_inline_idle(
+    &self,
+    slot: &mut Self::Idle,
+    rx_buf: &[u8],
+    tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome {
+    if rx_buf.starts_with(b"PING") {
+      self.inline_cnt.set(self.inline_cnt.get() + 1);
+      tx_buf.push(b'P');
+      tx_buf.push(slot.tag);
+      return InlineOutcome::Handled { consumed: 4 };
+    }
+    InlineOutcome::Unpark
+  }
+
+  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
+    if id == 77 && secret == b"sec" {
+      self.cancel_hit.set(self.cancel_hit.get() + 1);
+      return true;
+    }
+    false
+  }
+}
+
+struct EchoHook {
+  closed_cnt: Rc<Cell<u32>>,
+  shutdown_cnt: Rc<Cell<u32>>,
+  idle_shutdown_li: Rc<RefCell<Vec<u64>>>,
+}
+
+impl CoreHook<MockDriver, EchoProtocol> for EchoHook {
+  fn conn_started(&self, _id: u64, _conn: &mut TcpStream<MockDriver>) {}
+
+  async fn conn_closed(&self, _id: u64) {
+    self.closed_cnt.set(self.closed_cnt.get() + 1);
+  }
+
+  fn shutdown_started(&self) {
+    self.shutdown_cnt.set(self.shutdown_cnt.get() + 1);
+  }
+
+  async fn shutdown_idle(&self, conn: ResumedConn<MockDriver, EchoSession>) {
+    self.idle_shutdown_li.borrow_mut().push(conn.id);
+  }
+}
+
+#[test]
+fn core_server_inline_unpark_cancel_and_shutdown() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(driver);
+    let listener =
+      NetListener::bind_tcp(core.clone(), "127.0.0.1:0", ListenerCfg::default()).expect("bind");
+    let addr = listener.tcp_addr().expect("addr");
+
+    let stop = Shutdown::new();
+    let inline_cnt = Rc::new(Cell::new(0));
+    let cancel_hit = Rc::new(Cell::new(0));
+    let closed_cnt = Rc::new(Cell::new(0));
+    let shutdown_cnt = Rc::new(Cell::new(0));
+    let idle_shutdown_li = Rc::new(RefCell::new(Vec::new()));
+
+    let (cancel_tx, cancel_rx) = inbox_channel();
+    let proto = EchoProtocol {
+      inline_cnt: Rc::clone(&inline_cnt),
+      cancel_hit: Rc::clone(&cancel_hit),
+    };
+    let hook = EchoHook {
+      closed_cnt: Rc::clone(&closed_cnt),
+      shutdown_cnt: Rc::clone(&shutdown_cnt),
+      idle_shutdown_li: Rc::clone(&idle_shutdown_li),
+    };
+
+    let srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone())
+      .expect("build")
+      .with_cancel(cancel_rx);
+    let stat = srv.stat();
+    let waker = srv.idle_sweep_waker();
+
+    let srv_task = spawn_local(async move {
+      srv.run().await.expect("run");
+    });
+
+    cancel_tx
+      .send(CancelMsg {
+        id: 77,
+        secret: Box::from(*b"sec"),
+      })
+      .expect("cancel msg");
+    waker.wake();
+
+    let mut sock = TcpStream::connect(core, addr).await.expect("connect");
+    sleep(Duration::from_millis(10)).await;
+
+    let (w1, _) = sock.write_all(b"PING".to_vec()).await;
+    w1.expect("write PING");
+    let (r1, pong) = sock.read_exact(vec![0_u8; 2]).await;
+    r1.expect("read pong");
+    assert_eq!(&pong, b"P\x09");
+
+    let (w2, _) = sock.write_all(b"ECHO".to_vec()).await;
+    w2.expect("write ECHO");
+    let (r2, echo) = sock.read_exact(vec![0_u8; 4]).await;
+    r2.expect("read echo");
+    assert_eq!(&echo, b"ECHO");
+
+    sleep(Duration::from_millis(10)).await;
+    stop.trigger();
+    srv_task.await.expect("srv task");
+
+    assert_eq!(inline_cnt.get(), 1);
+    assert_eq!(cancel_hit.get(), 1);
+    assert_eq!(shutdown_cnt.get(), 1);
+    assert_eq!(closed_cnt.get(), 1);
+    assert_eq!(idle_shutdown_li.borrow().len(), 1);
+    assert_eq!(stat.active(), 0);
+    assert_eq!(stat.idle(), 0);
+  });
+}

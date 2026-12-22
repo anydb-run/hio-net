@@ -1,0 +1,3 @@
+[env]
+CARGO_TARGET_DIR = "{{config_root}}/../../target"
+_.source = ["./sh/env.sh"]

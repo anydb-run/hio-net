@@ -1,0 +1,69 @@
+
+[package]
+version = "0.2.0"
+readme = "README.md"
+name = "hio_uds"
+description = "Unix domain stream and listener for hio: path-addressed bind and connect, zero-atomic split halves, accept loops and optional handle passing"
+keywords = ["unix-socket", "ipc", "uds", "async", "networking"]
+categories = ["network-programming", "asynchronous", "os::unix-apis"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[dependencies.hio_net]
+path = "../net"
+version = "0.2.0"
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[dev-dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.2"
+
+[dev-dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.3"
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.1"
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+features = ["uds"]
+version = "0.2.2"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+features = ["uds"]
+version = "0.2.1"
+
+[target."cfg(target_os = \"windows\")".dev-dependencies.hio_win]
+path = "../../driver/win"
+features = ["uds"]
+version = "0.2.1"
+
+[lints]
+workspace = true

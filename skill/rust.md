@@ -1,0 +1,1 @@
+../sh/skill/rust.md

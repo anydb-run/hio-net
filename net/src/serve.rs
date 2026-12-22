@@ -1,0 +1,135 @@
+//! Shared accept loops of the stream listeners.
+//!
+//! A TCP and a Unix listener differ only in how they accept and in what they
+//! accept, so the accept-then-handle loops live here once, as the default
+//! methods of [`Acceptor`]. [`Acceptor::serve`] keeps the whole flow on the
+//! owning core, while [`Acceptor::serve_concurrent`] spawns one local task per
+//! accepted connection.
+
+use alloc::rc::Rc;
+use core::{future::Future, time::Duration};
+
+use hio_exec::{sleep, try_spawn_local};
+use hio_trait::{ErrorKind, IoError, IoResult};
+
+/// Default connection backlog of the convenience listener constructors.
+pub const DEFAULT_BACKLOG: i32 = 1024;
+
+/// Pause before accepting again after the kernel ran out of descriptors or
+/// buffers.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Waits out a failed accept that did not invalidate the listener.
+///
+/// A connection aborted or reset before it reached the accept queue is gone,
+/// not the listener. Running out of descriptors or buffers is temporary and
+/// backs off so the holders can release one. Only a failure that names the
+/// listening handle itself (including an already closed one) ends the loop.
+pub async fn retry_accept(err: IoError) -> IoResult<()> {
+  match err.kind() {
+    ErrorKind::ConnectionAborted
+    | ErrorKind::ConnectionReset
+    | ErrorKind::Interrupted
+    | ErrorKind::WouldBlock => Ok(()),
+    ErrorKind::OutOfMemory => {
+      sleep(ACCEPT_BACKOFF).await;
+      Ok(())
+    }
+    ErrorKind::Other if !err.is_closed() => {
+      sleep(ACCEPT_BACKOFF).await;
+      Ok(())
+    }
+    _ => Err(err),
+  }
+}
+
+/// Accepts one connection, retrying the failures that do not invalidate the
+/// listener.
+async fn accept_retry<A: Acceptor>(acceptor: &A) -> IoResult<A::Conn> {
+  loop {
+    match acceptor.accept_next().await {
+      Ok(conn) => return Ok(conn),
+      Err(err) => retry_accept(err).await?,
+    }
+  }
+}
+
+/// Source of accepted connections consumed by the shared accept loops.
+pub trait Acceptor: Sized {
+  /// Connection handed to the handler.
+  type Conn;
+
+  /// Waits for one connection.
+  fn accept_next(&self) -> impl Future<Output = IoResult<Self::Conn>>;
+
+  /// Accepts connections and runs `handler` on this core for each of them.
+  ///
+  /// A handler failure closes only the connection it was handed: the failure is
+  /// dropped and the loop keeps accepting, so one bad exchange can never stop
+  /// the listener. A failed accept ends the loop only when it names the
+  /// listening handle; a connection lost during accept is retried. A caller
+  /// that needs the handler failures uses [`Acceptor::serve_with`].
+  ///
+  /// # Errors
+  ///
+  /// Returns the accept error.
+  fn serve<F>(self, mut handler: F) -> impl Future<Output = IoResult<()>>
+  where
+    F: AsyncFnMut(Self::Conn) -> IoResult<()>,
+  {
+    async move {
+      loop {
+        let conn = accept_retry(&self).await?;
+        let _ = handler(conn).await;
+      }
+    }
+  }
+
+  /// Accepts connections and reports every handler failure to `on_err`.
+  ///
+  /// The accept contract matches [`Acceptor::serve`], and `on_err` runs on the
+  /// core that handled the connection, so a counter, a metric or a log sink
+  /// needs no synchronization.
+  ///
+  /// # Errors
+  ///
+  /// Returns the accept error.
+  fn serve_with<F, E>(self, mut handler: F, mut on_err: E) -> impl Future<Output = IoResult<()>>
+  where
+    F: AsyncFnMut(Self::Conn) -> IoResult<()>,
+    E: FnMut(IoError),
+  {
+    async move {
+      loop {
+        let conn = accept_retry(&self).await?;
+        if let Err(err) = handler(conn).await {
+          on_err(err);
+        }
+      }
+    }
+  }
+
+  /// Accepts connections and spawns one local task per connection.
+  ///
+  /// Every accepted connection is handled by an independent task on this core,
+  /// so a slow handler does not delay the accept loop. A spawn failure ends the
+  /// loop and is returned; handler errors are confined to their own task.
+  ///
+  /// # Errors
+  ///
+  /// Returns the accept error or the executor spawn error.
+  fn serve_concurrent<F>(self, handler: F) -> impl Future<Output = IoResult<()>>
+  where
+    Self::Conn: 'static,
+    F: AsyncFn(Self::Conn) -> IoResult<()> + 'static,
+  {
+    async move {
+      let handler = Rc::new(handler);
+      loop {
+        let conn = accept_retry(&self).await?;
+        let handler = Rc::clone(&handler);
+        try_spawn_local(async move { (*handler)(conn).await })?;
+      }
+    }
+  }
+}

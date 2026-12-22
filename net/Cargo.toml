@@ -1,0 +1,66 @@
+
+[package]
+version = "0.2.0"
+readme = "README.md"
+name = "hio_net"
+description = "Network socket base for hio: zero-allocation socket address parsing, core-local buffer pools created on first use with a 1 Hz reclaim hook, socket option builders and a linear unbound socket handle"
+keywords = ["socket", "zero-alloc", "buffer-pool", "networking", "async"]
+categories = ["network-programming", "asynchronous", "memory-management"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+std = ["hio_trait/std", "hio_buf/std", "hio_exec/std", "thiserror/std"]
+
+[dependencies.thiserror]
+version = "2.0.21"
+default-features = false
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+default-features = false
+
+[dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.4"
+default-features = false
+
+[dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.4"
+default-features = false
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.1"
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[[test]]
+name = "net"
+required-features = ["std"]
+
+[[test]]
+name = "zero_alloc"
+harness = false
+required-features = ["std"]
+
+[lints]
+workspace = true

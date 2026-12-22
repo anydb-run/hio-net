@@ -1,0 +1,86 @@
+
+[package]
+version = "0.2.1"
+readme = "README.md"
+name = "hio_tcp"
+description = "TCP socket and stream layer for hio: reuse-bound listener and hole-punching socket builder, zero-atomic split halves, managed receive windows and adaptive zero-copy writes"
+keywords = ["tcp", "socket", "zero-copy", "async", "networking"]
+categories = ["network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+idle = ["hio_trait/idle"]
+mesh = ["dep:hio_mesh"]
+
+[dependencies]
+thiserror = "2.0.21"
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[dependencies.hio_net]
+path = "../net"
+version = "0.2.0"
+
+[dependencies.hio_mesh]
+path = "../../core/mesh"
+optional = true
+version = "0.2.1"
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[dev-dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.2"
+
+[dev-dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.3"
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.1"
+features = ["idle"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.2"
+features = ["tcp", "idle"]
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.1"
+features = ["tcp", "idle", "poll", "uring"]
+
+[target."cfg(target_os = \"windows\")".dev-dependencies.hio_win]
+path = "../../driver/win"
+version = "0.2.1"
+features = ["tcp", "idle", "test-support"]
+
+[[example]]
+name = "idle_basic"
+required-features = ["idle"]
+
+[[test]]
+name = "readable"
+
+[lints]
+workspace = true

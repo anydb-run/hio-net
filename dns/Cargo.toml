@@ -1,0 +1,76 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_dns"
+description = "Thread-free DNS resolver for hio: pooled send-window RFC 1035 codec, compact TTL cache, singleflight lookup coalescing and an RFC 8305 Happy Eyeballs v2 racer"
+keywords = ["dns", "resolver", "happy-eyeballs", "async", "zero-copy"]
+categories = ["network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["tcp", "server"]
+tcp = ["dep:hio_tcp"]
+server = []
+
+[dependencies]
+thiserror = "2.0.21"
+ihash = "0.3.0"
+smallvec = "1.16.7"
+fastrand = "2.5.0"
+dns_wire = "0.1.0"
+
+[dependencies.hio_udp]
+version = "0.2.0"
+path = "../udp"
+
+[dependencies.hio_tcp]
+version = "0.2.1"
+path = "../tcp"
+optional = true
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.4"
+
+[dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.4"
+
+[dependencies.hio_sync]
+path = "../../core/sync"
+version = "0.2.2"
+
+[dependencies.hio_net]
+path = "../net"
+version = "0.2.0"
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.1"
+
+[lints]
+workspace = true
