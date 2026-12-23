@@ -479,6 +479,12 @@ struct EchoHook {
 }
 
 impl CoreHook<MockDriver, EchoProtocol> for EchoHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> Result<Self::Lease> {
+    Ok(())
+  }
+
   fn conn_started(&self, _id: u64, _conn: &mut TcpStream<MockDriver>) {}
 
   async fn conn_closed(&self, _id: u64) {
@@ -566,5 +572,175 @@ fn core_server_inline_unpark_cancel_and_shutdown() {
     assert_eq!(idle_shutdown_li.borrow().len(), 1);
     assert_eq!(stat.active(), 0);
     assert_eq!(stat.idle(), 0);
+  });
+}
+
+struct AdmissionLease {
+  dropped_cnt: Rc<Cell<u32>>,
+}
+
+impl Drop for AdmissionLease {
+  fn drop(&mut self) {
+    self.dropped_cnt.set(self.dropped_cnt.get() + 1);
+  }
+}
+
+struct GuardedHook {
+  admit_remaining: Rc<Cell<u32>>,
+  accept_cnt: Rc<Cell<u32>>,
+  started_cnt: Rc<Cell<u32>>,
+  resumed_cnt: Rc<Cell<u32>>,
+  closed_cnt: Rc<Cell<u32>>,
+  lease_drop_cnt: Rc<Cell<u32>>,
+  idle_shutdown_li: Rc<RefCell<Vec<u64>>>,
+}
+
+impl CoreHook<MockDriver, GuardedProto> for GuardedHook {
+  type Lease = AdmissionLease;
+
+  fn conn_accept(&self, _id: u64) -> Result<Self::Lease> {
+    self.accept_cnt.set(self.accept_cnt.get() + 1);
+    let rem = self.admit_remaining.get();
+    if rem == 0 {
+      return Err(Error::State("admission rejected"));
+    }
+    self.admit_remaining.set(rem - 1);
+    Ok(AdmissionLease {
+      dropped_cnt: Rc::clone(&self.lease_drop_cnt),
+    })
+  }
+
+  fn conn_started(&self, _id: u64, _conn: &mut TcpStream<MockDriver>) {
+    self.started_cnt.set(self.started_cnt.get() + 1);
+  }
+
+  fn conn_resumed(&self, _id: u64, _conn: &mut TcpStream<MockDriver>) {
+    self.resumed_cnt.set(self.resumed_cnt.get() + 1);
+  }
+
+  async fn conn_closed(&self, _id: u64) {
+    self.closed_cnt.set(self.closed_cnt.get() + 1);
+  }
+
+  async fn shutdown_idle(&self, conn: ResumedConn<MockDriver, EchoSession>) {
+    self.idle_shutdown_li.borrow_mut().push(conn.id);
+  }
+}
+
+struct GuardedProto {
+  handshake_cnt: Rc<Cell<u32>>,
+}
+
+impl ProtocolServer<MockDriver> for GuardedProto {
+  type Conn = TcpStream<MockDriver>;
+  type Idle = EchoSession;
+
+  async fn handshake(
+    &self,
+    raw: RawConn<MockDriver>,
+    _abort: AbortToken,
+  ) -> Result<HandshakeOutcome<Self::Conn>> {
+    self.handshake_cnt.set(self.handshake_cnt.get() + 1);
+    match raw {
+      RawConn::Tcp(io, _) => Ok(HandshakeOutcome::Conn(io)),
+      RawConn::Uds(_) => Err(Error::NotTcp),
+    }
+  }
+
+  async fn run_active(
+    &self,
+    conn: Self::Conn,
+    _abort: AbortToken,
+    _idle_park_delay: Duration,
+  ) -> RunOutcome<MockDriver, Self::Idle> {
+    RunOutcome::Idle(Box::new(IdleParkReq {
+      io: conn,
+      tls: IdleTls::Plain,
+      abort: AbortSource::new().token(),
+      session: EchoSession { tag: 7 },
+      deep_delay_ms: 0,
+    }))
+  }
+
+  async fn resume(
+    &self,
+    mut idle: ResumedConn<MockDriver, Self::Idle>,
+    _abort: AbortToken,
+  ) -> Result<Self::Conn> {
+    if !idle.rx_prefix.is_empty() {
+      let (res, _) = idle.io.write_all(idle.rx_prefix).await;
+      res?;
+    }
+    Ok(idle.io)
+  }
+}
+
+#[test]
+fn core_server_admission_failure_skips_handshake_and_resume_does_not_double_start() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(driver);
+    let listener =
+      NetListener::bind_tcp(core.clone(), "127.0.0.1:0", ListenerCfg::default()).expect("bind");
+    let addr = listener.tcp_addr().expect("addr");
+
+    let stop = Shutdown::new();
+    let admit_remaining = Rc::new(Cell::new(1));
+    let accept_cnt = Rc::new(Cell::new(0));
+    let handshake_cnt = Rc::new(Cell::new(0));
+    let started_cnt = Rc::new(Cell::new(0));
+    let resumed_cnt = Rc::new(Cell::new(0));
+    let closed_cnt = Rc::new(Cell::new(0));
+    let lease_drop_cnt = Rc::new(Cell::new(0));
+    let idle_shutdown_li = Rc::new(RefCell::new(Vec::new()));
+
+    let proto = GuardedProto {
+      handshake_cnt: Rc::clone(&handshake_cnt),
+    };
+    let hook = GuardedHook {
+      admit_remaining: Rc::clone(&admit_remaining),
+      accept_cnt: Rc::clone(&accept_cnt),
+      started_cnt: Rc::clone(&started_cnt),
+      resumed_cnt: Rc::clone(&resumed_cnt),
+      closed_cnt: Rc::clone(&closed_cnt),
+      lease_drop_cnt: Rc::clone(&lease_drop_cnt),
+      idle_shutdown_li: Rc::clone(&idle_shutdown_li),
+    };
+
+    let srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone())
+      .expect("build");
+    let srv_task = spawn_local(async move {
+      srv.run().await.expect("run");
+    });
+
+    // First connection is admitted, parked, then unparked by client payload -> conn_resumed (not conn_started).
+    let mut sock1 = TcpStream::connect(core.clone(), addr)
+      .await
+      .expect("connect1");
+    sleep(Duration::from_millis(10)).await;
+    let (w1, _) = sock1.write_all(b"WAKE".to_vec()).await;
+    w1.expect("write WAKE");
+    let (r1, echo) = sock1.read_exact(vec![0_u8; 4]).await;
+    r1.expect("read WAKE");
+    assert_eq!(&echo, b"WAKE");
+
+    // Second connection hits admission failure before handshake.
+    if let Ok(mut sock2) = TcpStream::connect(core, addr).await {
+      let (res, _) = sock2.read_exact(vec![0_u8; 1]).await;
+      assert!(res.is_err(), "rejected connection must close cleanly without payload");
+    }
+    sleep(Duration::from_millis(10)).await;
+
+    stop.trigger();
+    srv_task.await.expect("srv task");
+
+    assert_eq!(accept_cnt.get(), 2);
+    assert_eq!(handshake_cnt.get(), 1);
+    assert_eq!(started_cnt.get(), 1);
+    assert_eq!(resumed_cnt.get(), 1);
+    assert_eq!(closed_cnt.get(), 1);
+    assert_eq!(lease_drop_cnt.get(), 1);
+    assert_eq!(idle_shutdown_li.borrow().len(), 1);
   });
 }

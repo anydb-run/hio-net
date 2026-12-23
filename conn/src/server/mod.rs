@@ -16,7 +16,7 @@ use hio_sync::{
   mpsc::{self, Receiver, Sender},
 };
 use hio_trait::{IdleKey, IdlePollDriver, NetExtDriver, TcpDriver, UdsDriver};
-use ihash::HashSet;
+use ihash::HashMap;
 
 use self::{
   inline::InlineStep,
@@ -169,8 +169,21 @@ impl Default for CoreCfg {
 
 /// Lifecycle callbacks a protocol handler observes beside [`CoreServer`].
 pub trait CoreHook<D: TcpDriver + UdsDriver, H: ProtocolServer<D>>: 'static {
+  /// Admission lease held until the connection closes.
+  type Lease: 'static;
+
+  /// Admits a newly accepted raw connection before its protocol handshake runs.
+  ///
+  /// # Errors
+  ///
+  /// Rejects the connection when the hook cannot admit another active session.
+  fn conn_accept(&self, id: u64) -> Result<Self::Lease>;
+
   /// Observes a negotiated connection before it starts running.
   fn conn_started(&self, id: u64, conn: &mut H::Conn);
+
+  /// Observes an unparked connection before it resumes running.
+  fn conn_resumed(&self, _id: u64, _conn: &mut H::Conn) {}
 
   /// Releases the protocol state of a connection the driver closed.
   fn conn_closed(&self, id: u64) -> impl Future<Output = ()>;
@@ -225,6 +238,8 @@ pub struct CoreServer<
   listener: Option<NetListener<D>>,
   /// Shared three-tier idle pool.
   idle: IdleConnPool<D, H::Idle>,
+  /// Admission gate closed before drain begins reaping queued accepts.
+  accept_gate: Rc<Gate>,
   /// In-flight work gate used by graceful shutdown.
   gate: Rc<Gate>,
   /// Cross-core cancel inbox, when routed to this core.
@@ -253,8 +268,8 @@ pub struct CoreServer<
   handshake: Rc<Semaphore>,
   /// Live connection counters.
   stat: CoreStat,
-  /// Identifiers whose protocol state was not released yet.
-  live_id_li: HashSet<u64>,
+  /// Active connection admission leases awaiting final close.
+  live_lease_li: HashMap<u64, K::Lease>,
   /// Next connection identifier.
   next_id: u64,
   /// Reusable inline receive buffer.
@@ -300,6 +315,7 @@ where
       cfg,
       listener: Some(listener),
       idle,
+      accept_gate: Rc::new(Gate::new()),
       gate: Rc::new(Gate::new()),
       cancel: None,
       stop,
@@ -314,7 +330,7 @@ where
       cancel_task: None,
       handshake: Rc::new(Semaphore::new(CoreCfg::MAX_HANDSHAKE_CNT)),
       stat,
-      live_id_li: HashSet::default(),
+      live_lease_li: HashMap::default(),
       next_id: 1,
       rx_buf: vec![0_u8; 4096],
       tx_buf: Vec::new(),
@@ -565,10 +581,9 @@ where
   async fn handle_event(&mut self, event: CoreEvent<D, H::Idle>) {
     match event {
       CoreEvent::Incoming((raw, permit)) => {
-        let id = self.alloc_id();
         let shutdown = self.shutdown_abort.token();
         let handshake = self.handshake_abort.token();
-        self.spawn_raw(raw, permit, id, shutdown, handshake).await;
+        self.spawn_raw(raw, permit, shutdown, handshake).await;
       }
       CoreEvent::Done(end) => self.handle_done(end).await,
     }
@@ -591,7 +606,8 @@ where
 
   /// Releases one connection identifier and notifies the protocol hook.
   async fn close_id(&mut self, id: u64) {
-    if self.live_id_li.remove(&id) {
+    if let Some(lease) = self.live_lease_li.remove(&id) {
+      drop(lease);
       pinned(|| self.hook.conn_closed(id)).await;
     }
   }
@@ -653,11 +669,10 @@ where
       .publish(self.gate.active_cnt() as u64, self.idle.len() as u64);
   }
 
-  /// Allocates one connection identifier and marks its protocol state live.
+  /// Allocates one connection identifier.
   fn alloc_id(&mut self) -> u64 {
     let id = self.next_id;
     self.next_id = self.next_id.wrapping_add(1).max(1);
-    self.live_id_li.insert(id);
     id
   }
 }

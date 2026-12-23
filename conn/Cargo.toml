@@ -26,7 +26,7 @@ all-features = true
 workspace = true
 
 [dependencies]
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 log = "0.4.35"
 thiserror = "2.0.21"
 

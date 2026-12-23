@@ -31,14 +31,21 @@ where
     &mut self,
     raw: RawConn<D>,
     permit: HandshakePermit,
-    id: u64,
     shutdown: AbortToken,
     handshake: AbortToken,
   ) {
-    let Ok(guard) = self.gate.enter_owned() else {
-      self.close_id(id).await;
+    let Ok(accept_guard) = self.accept_gate.enter_owned() else {
       return;
     };
+    drop(accept_guard);
+    let Ok(guard) = self.gate.enter_owned() else {
+      return;
+    };
+    let id = self.alloc_id();
+    let Ok(lease) = self.hook.conn_accept(id) else {
+      return;
+    };
+    self.live_lease_li.insert(id, lease);
     let handler = Rc::clone(&self.handler);
     let hook = Rc::clone(&self.hook);
     let event_tx = self.event_tx.clone();
@@ -86,7 +93,7 @@ where
       let resume_token = token.clone();
       let end = match pinned(|| handler.resume(resumed, resume_token)).await {
         Ok(mut conn) => {
-          ctx.hook.conn_started(id, &mut conn);
+          ctx.hook.conn_resumed(id, &mut conn);
           run_conn(ctx, conn, id, token).await
         }
         Err(err) => {

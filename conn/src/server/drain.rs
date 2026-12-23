@@ -22,6 +22,7 @@ where
   /// Closes the accept gate, drains idle state, and aborts stragglers.
   pub(super) async fn shutdown_drain(&mut self) {
     let hard_deadline = Instant::now() + DRAIN_TIMEOUT;
+    drop(self.accept_gate.close());
     self.hook.shutdown_started();
     if let Some(mut task) = self.accept_task.take()
       && timeout_at(hard_deadline, &mut task).await.is_err()
@@ -83,7 +84,8 @@ where
       self.shutdown_abort.abort();
       if !self.await_gate(hard_deadline).await {
         log::debug!("hio_conn: shutdown drain exceeded {DRAIN_TIMEOUT:?}");
-        for id in take(&mut self.live_id_li) {
+        for (id, lease) in take(&mut self.live_lease_li) {
+          drop(lease);
           pinned(|| self.hook.conn_closed(id)).await;
         }
       }

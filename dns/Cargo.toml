@@ -29,10 +29,10 @@ server = []
 
 [dependencies]
 thiserror = "2.0.21"
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 smallvec = "1.16.7"
 fastrand = "2.5.0"
-dns_wire = "0.1.0"
+dns_wire = { version = "0.1.0", path = "../../../alg/net/dns_wire" }
 
 [dependencies.hio_udp]
 version = "0.2.0"
