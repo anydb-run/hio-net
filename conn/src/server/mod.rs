@@ -10,7 +10,6 @@ use core::{cell::Cell, future::Future, mem::take, time::Duration};
 use std::rc::Rc;
 
 use hio_exec::{Either, JoinHandle, select, sleep, try_spawn_local_in};
-use hio_mesh::InboxRx;
 use hio_sync::{
   AbortSource, AbortToken, Gate, Semaphore, TryRecvError,
   mpsc::{self, Receiver, Sender},
@@ -20,7 +19,7 @@ use ihash::HashMap;
 
 use self::{
   inline::InlineStep,
-  sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
+  sched::{OLTP_GROUP, install_default_share},
   task::{CoreEvent, HandshakePermit, SessionCtx, SessionEnd, pinned, run_conn, run_raw},
 };
 pub use self::{
@@ -80,7 +79,7 @@ pub enum InlineOutcome {
   Close,
 }
 
-/// Protocol-agnostic cancel message routed to [`CoreServer::with_cancel`].
+/// Protocol-agnostic cancel message.
 #[derive(Debug, Clone)]
 pub struct CancelMsg {
   /// Opaque target session identifier.
@@ -242,8 +241,6 @@ pub struct CoreServer<
   accept_gate: Rc<Gate>,
   /// In-flight work gate used by graceful shutdown.
   gate: Rc<Gate>,
-  /// Cross-core cancel inbox, when routed to this core.
-  cancel: Option<InboxRx<CancelMsg>>,
   /// Stop latch.
   stop: Shutdown,
   /// Accepted connections and finished sessions waiting for the main loop.
@@ -262,8 +259,6 @@ pub struct CoreServer<
   shutdown_abort: AbortSource,
   /// Accept task, awaited and reclaimed during shutdown.
   accept_task: Option<JoinHandle<()>>,
-  /// Cancel pump task, awaited and reclaimed during shutdown.
-  cancel_task: Option<JoinHandle<()>>,
   /// Handshake permits capped at [`CoreCfg::MAX_HANDSHAKE_CNT`].
   handshake: Rc<Semaphore>,
   /// Live connection counters.
@@ -317,7 +312,6 @@ where
       idle,
       accept_gate: Rc::new(Gate::new()),
       gate: Rc::new(Gate::new()),
-      cancel: None,
       stop,
       event_rx,
       event_tx,
@@ -327,7 +321,6 @@ where
       handshake_abort: AbortSource::new(),
       shutdown_abort: AbortSource::new(),
       accept_task: None,
-      cancel_task: None,
       handshake: Rc::new(Semaphore::new(CoreCfg::MAX_HANDSHAKE_CNT)),
       stat,
       live_lease_li: HashMap::default(),
@@ -336,13 +329,6 @@ where
       tx_buf: Vec::new(),
       rearm_buf: Vec::new(),
     })
-  }
-
-  /// Routes one cross-core cancel inbox into this server.
-  #[must_use]
-  pub fn with_cancel(mut self, port: InboxRx<CancelMsg>) -> Self {
-    self.cancel = Some(port);
-    self
   }
 
   /// Publishes the live counters into a caller-owned [`CoreStat`].
@@ -430,7 +416,6 @@ where
     })
     .map_err(|_| Error::State("no hio executor on this thread"))?;
     self.accept_task = Some(accept_task);
-    self.start_cancel_pump();
 
     let mut idle_turn = 0_u32;
     loop {
@@ -634,34 +619,6 @@ where
     }
   }
 
-  /// Spawns the task that consumes cross-core cancel requests until shutdown.
-  fn start_cancel_pump(&mut self) {
-    let Some(mut port) = self.cancel.take() else {
-      return;
-    };
-    let handler = Rc::clone(&self.handler);
-    let stop = self.stop.clone();
-    match try_spawn_local_in(BACKGROUND_GROUP, async move {
-      loop {
-        if stop.hit() {
-          break;
-        }
-        match select(stop.wait(), port.recv()).await {
-          Either::Left(()) => break,
-          Either::Right(Some(req)) => {
-            if !handler.handle_cancel(req.id, &req.secret) {
-              log::debug!("hio_conn: cancel request for id {} was not matched", req.id);
-            }
-          }
-          Either::Right(None) => break,
-        }
-      }
-    }) {
-      Ok(handle) => self.cancel_task = Some(handle),
-      Err(err) => log::debug!("hio_conn: failed to spawn cancel pump: {err}"),
-    }
-  }
-
   /// Publishes the live active and parked connection counts.
   fn publish_stat(&self) {
     self
@@ -682,9 +639,6 @@ impl<D: IdlePollDriver + UdsDriver, H: ProtocolServer<D> + 'static, K: CoreHook<
 {
   fn drop(&mut self) {
     if let Some(task) = self.accept_task.take() {
-      task.cancel();
-    }
-    if let Some(task) = self.cancel_task.take() {
       task.cancel();
     }
     self.handshake_abort.abort();

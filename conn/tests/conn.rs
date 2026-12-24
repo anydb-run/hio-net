@@ -10,14 +10,13 @@ use hio_buf::{ReadRentExt, WriteRentExt};
 use hio_cert::CertStoreCfg;
 use hio_cert_trait::CertLoader;
 use hio_conn::{
-  CancelMsg, CoreCfg, CoreHook, CoreServer, DehydratedOverlay, Error, FRAME_HEAD_MAX, FrameCfg,
-  FrameCodec, FrameHead, FramedStream, HandshakeOutcome, IDLE_SLOT_META_BYTE, IdleConnPool,
-  IdleParkReq, IdleSession, IdleTls, InlineOutcome, IoStream, ListenerCfg, NetListener,
-  OverlayReader, OverlayWriter, ProtocolServer, RawConn, Result, ResumedConn, RunOutcome, Shutdown,
-  TlsSource, TlsSourceTable, decode_be_u32,
+  CoreCfg, CoreHook, CoreServer, DehydratedOverlay, Error, FRAME_HEAD_MAX, FrameCfg, FrameCodec,
+  FrameHead, FramedStream, HandshakeOutcome, IDLE_SLOT_META_BYTE, IdleConnPool, IdleParkReq,
+  IdleSession, IdleTls, InlineOutcome, IoStream, ListenerCfg, NetListener, OverlayReader,
+  OverlayWriter, ProtocolServer, RawConn, Result, ResumedConn, RunOutcome, Shutdown, TlsSource,
+  TlsSourceTable, decode_be_u32,
 };
 use hio_exec::{Executor, sleep, spawn_local};
-use hio_mesh::inbox_channel;
 use hio_mock::MockDriver;
 use hio_net::NetCore;
 use hio_sync::{AbortSource, AbortToken};
@@ -517,7 +516,6 @@ fn core_server_inline_unpark_cancel_and_shutdown() {
     let shutdown_cnt = Rc::new(Cell::new(0));
     let idle_shutdown_li = Rc::new(RefCell::new(Vec::new()));
 
-    let (cancel_tx, cancel_rx) = inbox_channel();
     let proto = EchoProtocol {
       inline_cnt: Rc::clone(&inline_cnt),
       cancel_hit: Rc::clone(&cancel_hit),
@@ -529,8 +527,7 @@ fn core_server_inline_unpark_cancel_and_shutdown() {
     };
 
     let srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone())
-      .expect("build")
-      .with_cancel(cancel_rx);
+      .expect("build");
     let stat = srv.stat();
     let waker = srv.idle_sweep_waker();
 
@@ -538,12 +535,6 @@ fn core_server_inline_unpark_cancel_and_shutdown() {
       srv.run().await.expect("run");
     });
 
-    cancel_tx
-      .send(CancelMsg {
-        id: 77,
-        secret: Box::from(*b"sec"),
-      })
-      .expect("cancel msg");
     waker.wake();
 
     let mut sock = TcpStream::connect(core, addr).await.expect("connect");
@@ -566,7 +557,7 @@ fn core_server_inline_unpark_cancel_and_shutdown() {
     srv_task.await.expect("srv task");
 
     assert_eq!(inline_cnt.get(), 1);
-    assert_eq!(cancel_hit.get(), 1);
+    assert_eq!(cancel_hit.get(), 0);
     assert_eq!(shutdown_cnt.get(), 1);
     assert_eq!(closed_cnt.get(), 1);
     assert_eq!(idle_shutdown_li.borrow().len(), 1);

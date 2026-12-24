@@ -32,12 +32,6 @@ where
     }
     self.handshake_abort.abort();
     self.reap_event().await;
-    if let Some(mut task) = self.cancel_task.take()
-      && timeout_at(hard_deadline, &mut task).await.is_err()
-    {
-      log::debug!("hio_conn: cancel pump exceeded the shutdown deadline");
-      task.cancel();
-    }
     loop {
       if Instant::now() >= hard_deadline {
         break;
