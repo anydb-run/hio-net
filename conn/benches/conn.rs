@@ -202,7 +202,10 @@ fn bench_idle_pool_cycle(out: &mut impl Write) -> io::Result<()> {
               tag: i as u32,
               name: "postgres".to_owned(),
             },
+            idle_timeout_ms: 0,
             deep_delay_ms: 60_000,
+            tenant_id: None,
+            deadline_ms: None,
           },
         )
         .expect("park");
@@ -235,7 +238,10 @@ fn bench_idle_pool_cycle(out: &mut impl Write) -> io::Result<()> {
               tag: i as u32,
               name: "steady".to_owned(),
             },
+            idle_timeout_ms: 0,
             deep_delay_ms: 300_000,
+            tenant_id: None,
+            deadline_ms: None,
           },
         )
         .expect("park steady");

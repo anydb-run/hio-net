@@ -216,7 +216,10 @@ fn idle_conn_pool_park_inline_deep_sleep_expiry_and_hup() {
             db_name: "db1".to_owned(),
             rehydrated_cnt: 0,
           },
+          idle_timeout_ms: 0,
           deep_delay_ms: 60_000,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .expect("park k1");
@@ -266,7 +269,10 @@ fn idle_conn_pool_park_inline_deep_sleep_expiry_and_hup() {
             db_name: "deep_db".to_owned(),
             rehydrated_cnt: 0,
           },
+          idle_timeout_ms: 0,
           deep_delay_ms: 15,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .expect("park deep");
@@ -283,7 +289,10 @@ fn idle_conn_pool_park_inline_deep_sleep_expiry_and_hup() {
             db_name: "exp_db".to_owned(),
             rehydrated_cnt: 0,
           },
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .expect("park exp");
@@ -300,7 +309,10 @@ fn idle_conn_pool_park_inline_deep_sleep_expiry_and_hup() {
             db_name: "hup_db".to_owned(),
             rehydrated_cnt: 0,
           },
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .expect("park hup");
@@ -431,7 +443,10 @@ impl ProtocolServer<MockDriver> for EchoProtocol {
       tls: IdleTls::Plain,
       abort: AbortSource::new().token(),
       session: EchoSession { tag: 9 },
+      idle_timeout_ms: 0,
       deep_delay_ms: 0,
+      tenant_id: None,
+      deadline_ms: None,
     }))
   }
 
@@ -649,7 +664,10 @@ impl ProtocolServer<MockDriver> for GuardedProto {
       tls: IdleTls::Plain,
       abort: AbortSource::new().token(),
       session: EchoSession { tag: 7 },
+      idle_timeout_ms: 0,
       deep_delay_ms: 0,
+      tenant_id: None,
+      deadline_ms: None,
     }))
   }
 

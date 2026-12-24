@@ -1,6 +1,6 @@
 //! Generic shared parked-slot table with generation-checked slab storage.
 
-use core::{cell::RefCell, mem::take};
+use core::{cell::RefCell, mem::take, num::NonZeroU64};
 use std::rc::Rc;
 
 use hio_slab::{PagedGenSlab, SlabKey};
@@ -203,6 +203,17 @@ impl<S> IdleSlotHandle<S> {
     cnt
   }
 
+  /// Counts parked slots owned by `tenant_id`.
+  #[must_use]
+  pub fn count_tenant(&self, tenant_id: NonZeroU64) -> usize {
+    self.count_where(|slot| slot.tenant_id == Some(tenant_id))
+  }
+
+  /// Marks every parked slot owned by `tenant_id` aborted and returns the matched count.
+  pub fn abort_tenant(&self, tenant_id: NonZeroU64) -> usize {
+    self.abort_where(|slot| slot.tenant_id == Some(tenant_id))
+  }
+
   /// Visits every live parked slot with its `SlabKey`.
   pub fn for_each(&self, mut f: impl FnMut(SlabKey, &IdleSlot<S>)) {
     let table = self.inner.borrow();
@@ -233,6 +244,7 @@ impl<S> IdleSlotHandle<S> {
       idle_deadline_ms: 0,
       deep_at_ms: 0,
       wheel_pos: NO_NODE,
+      tenant_id: None,
     };
     self.insert(slot)
   }

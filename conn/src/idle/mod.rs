@@ -13,10 +13,10 @@ mod sweep;
 mod table;
 mod wheel;
 
-use core::{mem::replace, time::Duration};
+use core::{mem::replace, num::NonZeroU64, time::Duration};
 use std::{rc::Rc, time::Instant};
 
-use hio_exec::{ReclaimId, timeout_at, try_register_reclaim, unregister_reclaim};
+use hio_exec::{ReclaimId, timeout_at, try_now_ms, try_register_reclaim, unregister_reclaim};
 use hio_net::NetCore;
 use hio_slab::SlabKey;
 use hio_sync::{AbortSource, AbortToken, mpsc};
@@ -66,8 +66,14 @@ pub struct IdleParkReq<D: TcpDriver, S> {
   pub abort: AbortToken,
   /// Protocol session state implementing [`IdleSession`].
   pub session: S,
+  /// Relative idle timeout in milliseconds (`0` = fallback to [`IdleSession::idle_timeout_ms`]).
+  pub idle_timeout_ms: u64,
   /// Relative delay in milliseconds before the overlay moves to Tier 2A (`0` = disabled).
   pub deep_delay_ms: u64,
+  /// Optional tenant identifier owning this parked connection.
+  pub tenant_id: Option<NonZeroU64>,
+  /// Optional precomputed monotonic expiry deadline in milliseconds (`try_now_ms()` domain inside an executor).
+  pub deadline_ms: Option<u64>,
 }
 
 /// Unparked and rehydrated connection returned from [`IdleConnPool`].
@@ -255,7 +261,23 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     mut req: IdleParkReq<D, S>,
     now_ms: u64,
   ) -> (IdleSlot<S>, TcpStream<D>) {
-    let idle_deadline_ms = deadline_after(now_ms, req.session.idle_timeout_ms());
+    let rel_timeout_ms = if req.idle_timeout_ms != 0 {
+      req.idle_timeout_ms
+    } else {
+      req.session.idle_timeout_ms()
+    };
+    let rel_deadline_ms = deadline_after(now_ms, rel_timeout_ms);
+    let abs_deadline_ms = req.deadline_ms.map(|dl| {
+      let ref_now_ms = try_now_ms().unwrap_or(now_ms);
+      let rem_ms = dl.saturating_sub(ref_now_ms);
+      now_ms.saturating_add(rem_ms).max(1)
+    });
+    let idle_deadline_ms = match (rel_deadline_ms, abs_deadline_ms) {
+      (0, None) => 0,
+      (0, Some(abs)) => abs,
+      (rel, None) => rel,
+      (rel, Some(abs)) => rel.min(abs),
+    };
     let overlay = req
       .session
       .dehydrate_overlay()
@@ -272,6 +294,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
       idle_deadline_ms,
       deep_at_ms: deadline_after(now_ms, req.deep_delay_ms),
       wheel_pos: NO_NODE,
+      tenant_id: req.tenant_id,
     };
     (slot, req.io)
   }

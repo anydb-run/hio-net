@@ -1,6 +1,6 @@
 //! Inline Tier 1 slot metadata and its Tier 2A cold-overlay handle.
 
-use core::mem::size_of;
+use core::{mem::size_of, num::NonZeroU64};
 
 use hio_sync::AbortToken;
 use hio_trait::IdleKey;
@@ -43,6 +43,8 @@ pub struct IdleSlot<S> {
   pub(super) deep_at_ms: u64,
   /// Timing-wheel node index, or the wheel sentinel when no deadline is armed.
   pub(super) wheel_pos: u32,
+  /// Optional tenant identifier owning this parked connection.
+  pub(super) tenant_id: Option<NonZeroU64>,
 }
 
 /// Hard ceiling for the fixed per-connection slot metadata of Tier 1.
@@ -66,6 +68,20 @@ impl<S> IdleSlot<S> {
   #[must_use]
   pub const fn key(&self) -> IdleKey {
     self.key
+  }
+
+  /// Returns the optional tenant identifier owning this parked slot.
+  #[inline]
+  #[must_use]
+  pub const fn tenant_id(&self) -> Option<NonZeroU64> {
+    self.tenant_id
+  }
+
+  /// Returns the pool-relative monotonic idle deadline in milliseconds (`0` = unlimited).
+  #[inline]
+  #[must_use]
+  pub const fn idle_deadline_ms(&self) -> u64 {
+    self.idle_deadline_ms
   }
 
   /// Resident bytes retained by the Tier 1 hot payload or the Tier 2A arena.
@@ -97,7 +113,9 @@ impl<S> IdleSlot<S> {
 
   /// Recomputes both monotonic deadlines after an inline request was served.
   pub fn rearm_deadline(&mut self, now_ms: u64, idle_timeout_ms: u64, deep_delay_ms: u64) {
-    self.idle_deadline_ms = deadline_after(now_ms, idle_timeout_ms);
+    if idle_timeout_ms != 0 {
+      self.idle_deadline_ms = deadline_after(now_ms, idle_timeout_ms);
+    }
     if self.deep_at_ms != 0 {
       self.deep_at_ms = deadline_after(now_ms, deep_delay_ms);
     }
