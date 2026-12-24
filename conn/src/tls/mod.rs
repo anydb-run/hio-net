@@ -7,7 +7,7 @@ use core::{
   future::{Future, ready},
   result::Result as CoreResult,
 };
-use std::{borrow::Cow, fs, rc::Rc};
+use std::{borrow::Cow, fs, io::Error as StdIoError, rc::Rc};
 
 use hio_buf::BufPool;
 use hio_cert::{
@@ -79,10 +79,31 @@ pub struct TlsSourceTable {
   inner: Rc<TableInner>,
 }
 
+/// Stored certificate source inside [`TlsSourceTable`].
+#[derive(Clone)]
+enum TableSource {
+  /// PEM paths loaded off-core during handshake misses.
+  Pem { cert: Box<str>, key: Box<str> },
+  /// Shared single-core DER slices so repeated loads never clone payloads.
+  Der { cert: Rc<[u8]>, key: Rc<[u8]> },
+}
+
+impl From<TlsSource> for TableSource {
+  fn from(source: TlsSource) -> Self {
+    match source {
+      TlsSource::Pem { cert, key } => Self::Pem { cert, key },
+      TlsSource::Der { cert, key } => Self::Der {
+        cert: Rc::from(cert),
+        key: Rc::from(key),
+      },
+    }
+  }
+}
+
 /// A wildcard shares one registration key across all matching children.
 struct WildSource {
   /// Certificate material for every matching child.
-  source: TlsSource,
+  source: TableSource,
   /// Full normalized pattern including the leading wildcard.
   key: Box<str>,
 }
@@ -91,11 +112,11 @@ struct WildSource {
 #[derive(Default)]
 struct TableInner {
   /// Exact host entries.
-  exact: RefCell<HashMap<Box<str>, TlsSource>>,
+  exact: RefCell<HashMap<Box<str>, TableSource>>,
   /// Wildcards indexed by suffix.
   wild: RefCell<HashMap<Box<str>, WildSource>>,
   /// Fallback source of a host-less or unknown request.
-  default: RefCell<Option<TlsSource>>,
+  default: RefCell<Option<TableSource>>,
   /// Certificate loads served so far.
   load_cnt: Cell<u64>,
   /// Wakes the lazy sweep of the installed store after a load.
@@ -116,6 +137,7 @@ impl TlsSourceTable {
 
   /// Keeps the backing storage of a normalized host, including long suffixes.
   fn insert_key(&self, host: Box<str>, source: TlsSource) {
+    let source = TableSource::from(source);
     if let Some(suffix) = host.strip_prefix("*.") {
       let suffix: Box<str> = suffix.into();
       self
@@ -130,7 +152,7 @@ impl TlsSourceTable {
 
   /// Sets the source served without SNI or for an unknown host.
   pub fn set_default(&self, source: TlsSource) {
-    *self.inner.default.borrow_mut() = Some(source);
+    *self.inner.default.borrow_mut() = Some(TableSource::from(source));
   }
 
   /// Certificate loads served so far.
@@ -141,7 +163,7 @@ impl TlsSourceTable {
   }
 
   /// Resolves the source and scope of one request without loading it.
-  fn source_of(&self, host: Option<&str>) -> Option<(TlsSource, Option<CertScope>)> {
+  fn source_of(&self, host: Option<&str>) -> Option<(TableSource, Option<CertScope>)> {
     if let Some(host) = host {
       let host = norm_host(Some(host));
       if let Some(source) = self.inner.exact.borrow().get(host.as_ref()) {
@@ -191,10 +213,19 @@ impl CertLoader for TlsSourceTable {
   ) -> impl Future<Output = CoreResult<Option<CertBundle>, Self::Err>> {
     self.inner.load_cnt.set(self.inner.load_cnt.get() + 1);
     self.wake_sweep();
-    ready(match self.source_of(host) {
-      Some((source, scope)) => to_bundle(&source, scope).map(Some),
-      None => Ok(None),
-    })
+    let resolved = self.source_of(host);
+    async move {
+      let Some((source, scope)) = resolved else {
+        return Ok(None);
+      };
+      let bundle = match source {
+        TableSource::Der { cert, key } => CertBundle::shared_der(vec![cert], key),
+        TableSource::Pem { cert, key } => {
+          load_pem_async(cert.into_string(), key.into_string()).await?
+        }
+      };
+      Ok(Some(with_scope(bundle, scope)))
+    }
   }
 
   fn remove(&self, _cert: &ExpiredCert<'_>) -> impl Future<Output = CoreResult<(), Self::Err>> {
@@ -202,9 +233,33 @@ impl CertLoader for TlsSourceTable {
   }
 }
 
-/// Converts one source into the encoded bundle the store consumes.
-fn to_bundle(source: &TlsSource, scope: Option<CertScope>) -> Result<CertBundle> {
-  let bundle = match source {
+/// Attaches a resolved scope to a loaded bundle when present.
+#[inline]
+fn with_scope(bundle: CertBundle, scope: Option<CertScope>) -> CertBundle {
+  match scope {
+    Some(scope) => bundle.with_scope(scope),
+    None => bundle,
+  }
+}
+
+/// Reads PEM files on the off-core blocking pool so the event loop never stalls on disk IO.
+async fn load_pem_async(cert: String, key: String) -> Result<CertBundle> {
+  let handle = hio_exec::try_spawn_blocking(move || -> CoreResult<(String, String), StdIoError> {
+    let cert_pem = fs::read_to_string(&cert)?;
+    let key_pem = fs::read_to_string(&key)?;
+    Ok((cert_pem, key_pem))
+  })
+  .map_err(|_| Error::State("async PEM load requires an active hio executor"))?;
+  let (cert_pem, key_pem) = handle
+    .await
+    .map_err(|_| Error::State("async PEM load task cancelled"))?
+    .map_err(IoError::from)?;
+  Ok(CertBundle::pem(cert_pem, key_pem))
+}
+
+/// Converts one control-plane source into an initial encoded bundle.
+fn sync_bundle(source: &TlsSource) -> Result<CertBundle> {
+  Ok(match source {
     TlsSource::Der { cert, key } => CertBundle::der(
       vec![cert.clone().into_boxed_slice()],
       key.clone().into_boxed_slice(),
@@ -213,10 +268,6 @@ fn to_bundle(source: &TlsSource, scope: Option<CertScope>) -> Result<CertBundle>
       fs::read_to_string(cert.as_ref()).map_err(IoError::from)?,
       fs::read_to_string(key.as_ref()).map_err(IoError::from)?,
     ),
-  };
-  Ok(match scope {
-    Some(scope) => bundle.with_scope(scope),
-    None => bundle,
   })
 }
 
@@ -643,7 +694,7 @@ fn build_acceptor(
   pool: &Rc<BufPool>,
   alpn_li: &[Vec<u8>],
 ) -> Result<Rc<TlsAcceptor>> {
-  let bundle = to_bundle(source, None)?;
+  let bundle = sync_bundle(source)?;
   let cfg = build_ktls_server_cfg(bundle, alpn_li.to_vec())?;
   Ok(Rc::new(TlsAcceptor::new(cfg, Rc::clone(pool))))
 }

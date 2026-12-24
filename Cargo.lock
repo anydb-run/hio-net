@@ -123,6 +123,7 @@ dependencies = [
  "rustls",
  "rustls-graviola-quic",
  "rustls-pemfile",
+ "s3fifo",
  "thiserror",
  "webpki-roots",
 ]
@@ -529,6 +530,13 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "s3fifo"
+version = "0.1.1"
+dependencies = [
+ "ihash",
 ]
 
 [[package]]

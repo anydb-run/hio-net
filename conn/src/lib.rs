@@ -27,7 +27,7 @@ pub use self::{
   },
   idle::{
     IDLE_SLOT_META_BYTE, IdleConnPool, IdleParkReq, IdleResume, IdleSession, IdleSlot,
-    IdleSlotHandle, IdleSweep, IdleTake, IdleWake, ResumedConn,
+    IdleSlotHandle, IdleSlotObserver, IdleSweep, IdleTake, IdleWake, ResumedConn,
   },
   listener::{ListenerCfg, NetListener},
   mesh::CoreInbox,

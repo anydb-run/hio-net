@@ -4,17 +4,17 @@ use core::{
   cell::{Cell, RefCell},
   time::Duration,
 };
-use std::{rc::Rc, thread};
+use std::{env, fs, process, rc::Rc, thread};
 
 use hio_buf::{ReadRentExt, WriteRentExt};
 use hio_cert::CertStoreCfg;
-use hio_cert_trait::CertLoader;
+use hio_cert_trait::{CertChain, CertLoader, PrivateKey};
 use hio_conn::{
   CoreCfg, CoreHook, CoreServer, DehydratedOverlay, Error, FRAME_HEAD_MAX, FrameCfg, FrameCodec,
   FrameHead, FramedStream, HandshakeOutcome, IDLE_SLOT_META_BYTE, IdleConnPool, IdleParkReq,
-  IdleSession, IdleTls, InlineOutcome, IoStream, ListenerCfg, NetListener, OverlayReader,
-  OverlayWriter, ProtocolServer, RawConn, Result, ResumedConn, RunOutcome, Shutdown, TlsSource,
-  TlsSourceTable, decode_be_u32,
+  IdleSession, IdleSlot, IdleSlotHandle, IdleSlotObserver, IdleTls, InlineOutcome, IoStream,
+  ListenerCfg, NetListener, OverlayReader, OverlayWriter, ProtocolServer, RawConn, Result,
+  ResumedConn, RunOutcome, Shutdown, TlsSource, TlsSourceTable, decode_be_u32,
 };
 use hio_exec::{Executor, sleep, spawn_local};
 use hio_mock::MockDriver;
@@ -755,4 +755,137 @@ fn core_server_admission_failure_skips_handshake_and_resume_does_not_double_star
     assert_eq!(lease_drop_cnt.get(), 1);
     assert_eq!(idle_shutdown_li.borrow().len(), 1);
   });
+}
+
+#[test]
+fn tls_source_table_async_pem_offload_and_zero_clone_der() {
+  let dir = env::temp_dir();
+  let pid = process::id();
+  let cert_path = dir.join(format!("hio_conn_rv2_06_{pid}.crt"));
+  let key_path = dir.join(format!("hio_conn_rv2_06_{pid}.key"));
+  fs::write(
+    &cert_path,
+    "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+  )
+  .expect("write cert");
+  fs::write(
+    &key_path,
+    "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n",
+  )
+  .expect("write key");
+
+  let table = TlsSourceTable::new();
+  table.insert(
+    "pem.example.com",
+    TlsSource::pem(
+      cert_path.to_string_lossy().into_owned(),
+      key_path.to_string_lossy().into_owned(),
+    ),
+  );
+  table.insert(
+    "missing.example.com",
+    TlsSource::pem(
+      dir
+        .join(format!("hio_conn_rv2_06_missing_{pid}.crt"))
+        .to_string_lossy()
+        .into_owned(),
+      key_path.to_string_lossy().into_owned(),
+    ),
+  );
+  table.insert(
+    "der.example.com",
+    TlsSource::der(vec![7_u8; 64], vec![9_u8; 32]),
+  );
+
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(driver);
+  exec.block_on(async move {
+    let ticks = Rc::new(Cell::new(0_u32));
+    let ticks_bg = Rc::clone(&ticks);
+    let ticker = spawn_local(async move {
+      for _ in 0..3 {
+        sleep(Duration::from_millis(1)).await;
+        ticks_bg.set(ticks_bg.get() + 1);
+      }
+    });
+
+    let pem_bundle = CertLoader::load(&table, Some("pem.example.com"))
+      .await
+      .expect("load pem")
+      .expect("pem bundle");
+    assert!(matches!(pem_bundle.chain, CertChain::Pem(_)));
+    assert!(matches!(pem_bundle.key, PrivateKey::Pem(_)));
+
+    let missing_err = CertLoader::load(&table, Some("missing.example.com"))
+      .await
+      .expect_err("missing pem must return io error");
+    assert!(matches!(missing_err, Error::Io(_)));
+
+    ticker.await.expect("ticker");
+    assert_eq!(ticks.get(), 3);
+
+    let first = CertLoader::load(&table, Some("der.example.com"))
+      .await
+      .expect("load first der")
+      .expect("der bundle");
+    let (first_cert, first_key) = match (first.chain, first.key) {
+      (CertChain::SharedDer(mut chain), PrivateKey::SharedDer(key)) => {
+        (chain.pop().expect("leaf der"), key)
+      }
+      _ => panic!("expected SharedDer bundle"),
+    };
+
+    for _ in 0..1000 {
+      let next = CertLoader::load(&table, Some("der.example.com"))
+        .await
+        .expect("load repeated der")
+        .expect("der bundle");
+      match (next.chain, next.key) {
+        (CertChain::SharedDer(chain), PrivateKey::SharedDer(key)) => {
+          assert_eq!(chain.len(), 1);
+          assert!(Rc::ptr_eq(&first_cert, &chain[0]));
+          assert!(Rc::ptr_eq(&first_key, &key));
+        }
+        _ => panic!("expected SharedDer bundle"),
+      }
+    }
+  });
+
+  let _ = fs::remove_file(&cert_path);
+  let _ = fs::remove_file(&key_path);
+}
+
+#[test]
+fn idle_slot_observer_tracks_insert_and_remove() {
+  #[derive(Default)]
+  struct Log {
+    events: Vec<(u8, hio_slab::SlabKey, u64)>,
+  }
+  struct Obs(Rc<RefCell<Log>>);
+  impl IdleSlotObserver<EchoSession> for Obs {
+    fn on_insert(&mut self, key: hio_slab::SlabKey, slot: &IdleSlot<EchoSession>) {
+      self.0.borrow_mut().events.push((1, key, slot.id()));
+    }
+
+    fn on_remove(&mut self, key: hio_slab::SlabKey, slot: &IdleSlot<EchoSession>) {
+      self.0.borrow_mut().events.push((2, key, slot.id()));
+    }
+
+    fn on_clear(&mut self) {
+      let _ = &self.0;
+    }
+  }
+
+  let handle = IdleSlotHandle::<EchoSession>::new_test();
+  let k1 = handle.test_insert(11, EchoSession { tag: 1 }, AbortSource::new().token());
+  let log = Rc::new(RefCell::new(Log::default()));
+  handle.set_observer(Obs(Rc::clone(&log)));
+  let k2 = handle.test_insert(22, EchoSession { tag: 2 }, AbortSource::new().token());
+  assert!(handle.test_remove(k1));
+  assert!(handle.test_remove(k2));
+
+  assert_eq!(
+    log.borrow().events,
+    vec![(1, k1, 11), (1, k2, 22), (2, k1, 11), (2, k2, 22)]
+  );
 }

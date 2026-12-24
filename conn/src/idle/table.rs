@@ -14,12 +14,29 @@ use super::{
 };
 use crate::stream::IdleTls;
 
+/// Observer notified whenever a parked slot enters, leaves, or clears the table.
+///
+/// Implementations run synchronously inside table mutations on the owning core
+/// and must not re-enter [`IdleSlotHandle`] methods from inside a callback.
+pub trait IdleSlotObserver<S> {
+  /// Called immediately after `slot` is inserted at `key`.
+  fn on_insert(&mut self, key: SlabKey, slot: &IdleSlot<S>);
+
+  /// Called immediately after `slot` at `key` is removed.
+  fn on_remove(&mut self, key: SlabKey, slot: &IdleSlot<S>);
+
+  /// Called when every slot in the table is dropped by a forced close.
+  fn on_clear(&mut self);
+}
+
 /// Paged table of parked slots plus the aborted list.
 pub(super) struct IdleSlotTable<S> {
   /// Generation-guarded slot storage shared with the socket set.
   slot_slab: PagedGenSlab<IdleSlot<S>>,
   /// Slots marked aborted, pending a sweep.
   aborted: Vec<SlabKey>,
+  /// Optional per-core lifecycle observer for external secondary indices.
+  observer: Option<Box<dyn IdleSlotObserver<S>>>,
 }
 
 impl<S> Default for IdleSlotTable<S> {
@@ -27,6 +44,7 @@ impl<S> Default for IdleSlotTable<S> {
     Self {
       slot_slab: PagedGenSlab::new(),
       aborted: Vec::new(),
+      observer: None,
     }
   }
 }
@@ -54,14 +72,50 @@ impl<S> Default for IdleSlotHandle<S> {
 }
 
 impl<S> IdleSlotHandle<S> {
+  /// Installs a per-core observer and replays any already live slots to it.
+  pub fn set_observer(&self, mut observer: impl IdleSlotObserver<S> + 'static) {
+    let mut table = self.inner.borrow_mut();
+    for (key, slot) in table.slot_slab.iter() {
+      observer.on_insert(key, slot);
+    }
+    table.observer = Some(Box::new(observer));
+  }
+
+  /// Removes any installed slot observer.
+  pub fn clear_observer(&self) {
+    self.inner.borrow_mut().observer = None;
+  }
+
   /// Inserts one parked slot and returns its generation-checked key.
   pub(super) fn insert(&self, slot: IdleSlot<S>) -> SlabKey {
-    self.inner.borrow_mut().slot_slab.insert(slot)
+    let mut table = self.inner.borrow_mut();
+    let IdleSlotTable {
+      slot_slab,
+      observer,
+      ..
+    } = &mut *table;
+    let key = slot_slab.insert(slot);
+    if let Some(obs) = observer.as_deref_mut()
+      && let Some(slot_ref) = slot_slab.get(key)
+    {
+      obs.on_insert(key, slot_ref);
+    }
+    key
   }
 
   /// Removes one slot by key.
   pub(super) fn remove(&self, key: SlabKey) -> Option<IdleSlot<S>> {
-    self.inner.borrow_mut().slot_slab.remove(key)
+    let mut table = self.inner.borrow_mut();
+    let IdleSlotTable {
+      slot_slab,
+      observer,
+      ..
+    } = &mut *table;
+    let removed = slot_slab.remove(key)?;
+    if let Some(obs) = observer.as_deref_mut() {
+      obs.on_remove(key, &removed);
+    }
+    Some(removed)
   }
 
   /// Borrows one slot through the shared table.
@@ -119,6 +173,9 @@ impl<S> IdleSlotHandle<S> {
     let mut table = self.inner.borrow_mut();
     table.slot_slab = PagedGenSlab::new();
     table.aborted.clear();
+    if let Some(obs) = table.observer.as_deref_mut() {
+      obs.on_clear();
+    }
   }
 
   /// Whether empty slot pages can be returned to the allocator.

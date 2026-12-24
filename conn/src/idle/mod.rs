@@ -32,7 +32,7 @@ use self::{
 pub use self::{
   outcome::{IdleResume, IdleSweep, IdleTake},
   slot::{IDLE_SLOT_META_BYTE, IdleSlot},
-  table::IdleSlotHandle,
+  table::{IdleSlotHandle, IdleSlotObserver},
 };
 use crate::{
   error::{Error, Result},
