@@ -541,8 +541,8 @@ fn core_server_inline_unpark_cancel_and_shutdown() {
       idle_shutdown_li: Rc::clone(&idle_shutdown_li),
     };
 
-    let srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone())
-      .expect("build");
+    let srv =
+      CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone()).expect("build");
     let stat = srv.stat();
     let waker = srv.idle_sweep_waker();
 
@@ -717,8 +717,8 @@ fn core_server_admission_failure_skips_handshake_and_resume_does_not_double_star
       idle_shutdown_li: Rc::clone(&idle_shutdown_li),
     };
 
-    let srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone())
-      .expect("build");
+    let srv =
+      CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone()).expect("build");
     let srv_task = spawn_local(async move {
       srv.run().await.expect("run");
     });
@@ -737,7 +737,10 @@ fn core_server_admission_failure_skips_handshake_and_resume_does_not_double_star
     // Second connection hits admission failure before handshake.
     if let Ok(mut sock2) = TcpStream::connect(core, addr).await {
       let (res, _) = sock2.read_exact(vec![0_u8; 1]).await;
-      assert!(res.is_err(), "rejected connection must close cleanly without payload");
+      assert!(
+        res.is_err(),
+        "rejected connection must close cleanly without payload"
+      );
     }
     sleep(Duration::from_millis(10)).await;
 

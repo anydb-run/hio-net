@@ -179,10 +179,7 @@ fn idle_park_req_fields_drive_expiry_and_tenant_isolation() {
         .with_slot(k3, |slot| slot.idle_deadline_ms() > 0)
         .unwrap_or(false)
     );
-    assert_eq!(
-      pool.with_slot(k4, |slot| slot.idle_deadline_ms()),
-      Some(0)
-    );
+    assert_eq!(pool.with_slot(k4, |slot| slot.idle_deadline_ms()), Some(0));
     assert_eq!(slots.count_tenant(t1), 3);
     assert_eq!(slots.count_tenant(t2), 2);
 
