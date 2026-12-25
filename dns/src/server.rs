@@ -45,7 +45,7 @@ use hio_sync::AbortToken;
 use hio_tcp::{TcpListener, TcpStream};
 #[cfg(feature = "tcp")]
 use hio_trait::TcpDriver;
-use hio_trait::{ErrorKind, IoError, NS_PER_SEC, NetStdDriver, UdpDriver};
+use hio_trait::{ErrorKind, NS_PER_SEC, NetStdDriver, UdpDriver};
 use hio_udp::UdpSock;
 use ihash::IHasher;
 
@@ -413,23 +413,6 @@ async fn build_response<Z: DnsZoneSpi>(
   Some((resp, name_norm, qtype_raw, udp_limit))
 }
 
-/// Returns whether a UDP `send_to` failure is peer- or path-induced rather than a fatal local socket error.
-const fn is_transient_udp_send_err(err: &IoError) -> bool {
-  matches!(
-    err.kind(),
-    ErrorKind::ConnectionReset
-      | ErrorKind::ConnectionRefused
-      | ErrorKind::ConnectionAborted
-      | ErrorKind::BrokenPipe
-      | ErrorKind::HostUnreachable
-      | ErrorKind::NetworkUnreachable
-      | ErrorKind::MessageTooLong
-      | ErrorKind::TimedOut
-      | ErrorKind::WouldBlock
-      | ErrorKind::Interrupted
-  )
-}
-
 /// Authoritative DNS server loops running on a single core.
 pub struct DnsServer<D, Z>(PhantomData<(*const D, *const Z)>);
 
@@ -515,11 +498,9 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
         Ok(buf) => buf,
         Err(_) => LocalBufMut::with_cap(rx_cap),
       };
-      if let Err(err) = send_res
-        && !is_transient_udp_send_err(&err)
-      {
-        return Err(DnsError::from(err));
-      }
+      // Single-packet UDP send failures (e.g. peer unreachable, EACCES, ENOBUFS)
+      // drop only this reply; listener termination is driven exclusively by recv_from.
+      let _ = send_res;
     }
   }
 }
@@ -530,26 +511,6 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
 /// a follow-up signature alignment (`Rc<Z>` + owned `AbortToken`) can switch to `Semaphore` + `spawn_local`.
 #[cfg(feature = "tcp")]
 type TcpConnFut<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
-
-/// Returns whether a per-connection DNS-over-TCP error represents normal peer
-/// teardown or malformed client input rather than a fatal local socket fault.
-#[cfg(feature = "tcp")]
-fn is_expected_tcp_conn_err(err: &DnsError) -> bool {
-  match err {
-    DnsError::MalformedPkt => true,
-    DnsError::Io(io_err) => matches!(
-      io_err.kind(),
-      ErrorKind::UnexpectedEof
-        | ErrorKind::ConnectionReset
-        | ErrorKind::ConnectionAborted
-        | ErrorKind::BrokenPipe
-        | ErrorKind::TimedOut
-        | ErrorKind::WouldBlock
-        | ErrorKind::Interrupted
-    ),
-    _ => false,
-  }
-}
 
 /// Returns a `None` slot typed to match the future returned by `retry_accept`.
 #[cfg(feature = "tcp")]
@@ -608,16 +569,8 @@ impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
       let mut idx = 0;
       while idx < conn_li.len() {
         match conn_li[idx].as_mut().poll(cx) {
-          Poll::Ready(Ok(())) => {
+          Poll::Ready(_) => {
             drop(conn_li.swap_remove(idx));
-          }
-          Poll::Ready(Err(err)) => {
-            drop(conn_li.swap_remove(idx));
-            if !is_expected_tcp_conn_err(&err) {
-              accept_slot.set(None);
-              retry_slot.set(None);
-              return Poll::Ready(Err(err));
-            }
           }
           Poll::Pending => {
             idx += 1;
@@ -647,14 +600,8 @@ impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
             Poll::Ready(Ok((stream, client))) => {
               accept_slot.set(None);
               let mut conn = Box::pin(serve_tcp_conn(stream, client, zone, cfg, stop));
-              match conn.as_mut().poll(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(err)) => {
-                  if !is_expected_tcp_conn_err(&err) {
-                    return Poll::Ready(Err(err));
-                  }
-                }
-                Poll::Pending => conn_li.push(conn),
+              if conn.as_mut().poll(cx).is_pending() {
+                conn_li.push(conn);
               }
             }
             Poll::Ready(Err(err)) => {

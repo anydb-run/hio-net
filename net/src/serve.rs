@@ -19,12 +19,71 @@ pub const DEFAULT_BACKLOG: i32 = 1024;
 /// buffers.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
 
+/// Returns whether a raw OS error inside [`ErrorKind::Other`] represents a
+/// transient resource or handshake failure that should back off and retry.
+///
+/// Uses a strict fail-closed allowlist so permanent handle errors such as
+/// `EBADF`, `ENOTSOCK`, `EFAULT`, `ESHUTDOWN`, or code-less `ErrorKind::Other`
+/// immediately end the accept loop.
+const fn is_transient_accept_os_code(code: i32) -> bool {
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  {
+    // `ENFILE` (23), `EMFILE` (24), `EPROTO` (71), `ENOBUFS` (105).
+    matches!(code, 23 | 24 | 71 | 105)
+  }
+  #[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+  ))]
+  {
+    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55), `EPROTO` (100).
+    matches!(code, 23 | 24 | 55 | 100)
+  }
+  #[cfg(target_os = "freebsd")]
+  {
+    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55), `EPROTO` (92).
+    matches!(code, 23 | 24 | 55 | 92)
+  }
+  #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+  {
+    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55).
+    matches!(code, 23 | 24 | 55)
+  }
+  #[cfg(windows)]
+  {
+    // `WSAEMFILE` (10024), `WSAENOBUFS` (10055).
+    matches!(code, 10024 | 10055)
+  }
+  #[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    windows,
+  )))]
+  {
+    let _ = code;
+    false
+  }
+}
+
 /// Waits out a failed accept that did not invalidate the listener.
 ///
 /// A connection aborted or reset before it reached the accept queue is gone,
 /// not the listener. Running out of descriptors or buffers is temporary and
-/// backs off so the holders can release one. Only a failure that names the
-/// listening handle itself (including an already closed one) ends the loop.
+/// backs off so the holders can release one. Any unrecognized `ErrorKind::Other`
+/// or fatal handle failure (including `EBADF`, `ENOTSOCK`, `EFAULT`, and
+/// `ESHUTDOWN`) ends the loop immediately.
 pub async fn retry_accept(err: IoError) -> IoResult<()> {
   match err.kind() {
     ErrorKind::ConnectionAborted
@@ -35,7 +94,7 @@ pub async fn retry_accept(err: IoError) -> IoResult<()> {
       sleep(ACCEPT_BACKOFF).await;
       Ok(())
     }
-    ErrorKind::Other if !err.is_closed() => {
+    ErrorKind::Other if err.raw_os_error().is_some_and(is_transient_accept_os_code) => {
       sleep(ACCEPT_BACKOFF).await;
       Ok(())
     }

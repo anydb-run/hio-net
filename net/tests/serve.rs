@@ -5,12 +5,15 @@ use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
   future::{Future, poll_fn},
+  rc::Rc,
   task::Poll,
 };
 
-use hio_net::Acceptor;
+use hio_exec::{Executor, now_ns};
+use hio_mock::MockDriver;
+use hio_net::{Acceptor, retry_accept};
 use hio_test_support::block_on;
-use hio_trait::{ErrorKind, IoError, IoResult};
+use hio_trait::{DriverCfg, ErrorKind, IoError, IoResult};
 
 /// Acceptor that yields `total` connections and then fails forever.
 struct TestAcceptor {
@@ -128,4 +131,106 @@ fn serve_retries_an_aborted_connection() {
     out.expect_err("accept failure ends the loop").kind(),
     ErrorKind::InvalidInput
   );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const fn test_os_codes() -> (i32, i32, i32, i32, i32, i32) {
+  // (ENOTSOCK, EFAULT, ESHUTDOWN, EMFILE, ENFILE, ENOBUFS)
+  (88, 14, 108, 24, 23, 105)
+}
+
+#[cfg(any(
+  target_os = "macos",
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "watchos",
+  target_os = "visionos",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd",
+  target_os = "dragonfly",
+))]
+const fn test_os_codes() -> (i32, i32, i32, i32, i32, i32) {
+  (38, 14, 58, 24, 23, 55)
+}
+
+#[cfg(windows)]
+const fn test_os_codes() -> (i32, i32, i32, i32, i32, i32) {
+  (10038, 10014, 10058, 10024, 10024, 10055)
+}
+
+#[test]
+fn retry_accept_fails_closed_on_permanent_other_and_sleeps_only_on_transient() {
+  const ACCEPT_BACKOFF_NS: u64 = 10_000_000;
+  let (enotsock, efault, eshutdown, emfile, enfile, enobufs) = test_os_codes();
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    // 1. Permanent `Other` errors must return Err immediately without sleeping.
+    for fatal_err in [
+      IoError::from_os(ErrorKind::Other, enotsock),
+      IoError::from_os(ErrorKind::Other, efault),
+      IoError::from_os(ErrorKind::Other, eshutdown),
+      IoError::closed(),
+      IoError::new(ErrorKind::Other),
+    ] {
+      let t0 = now_ns();
+      let res = retry_accept(fatal_err).await;
+      let elapsed = now_ns().saturating_sub(t0);
+      assert!(
+        res.is_err(),
+        "permanent error {fatal_err:?} must not be retried"
+      );
+      assert!(
+        elapsed < ACCEPT_BACKOFF_NS,
+        "permanent error {fatal_err:?} slept {elapsed}ns unexpectedly"
+      );
+    }
+
+    // 2. Transient peer/signal errors retry immediately without sleeping.
+    for kind in [
+      ErrorKind::ConnectionAborted,
+      ErrorKind::ConnectionReset,
+      ErrorKind::Interrupted,
+      ErrorKind::WouldBlock,
+    ] {
+      let t0 = now_ns();
+      retry_accept(IoError::new(kind))
+        .await
+        .expect("transient kind must retry");
+      assert!(now_ns().saturating_sub(t0) < ACCEPT_BACKOFF_NS);
+    }
+
+    // 3. Explicit transient resource exhaustion errors back off for ACCEPT_BACKOFF and retry.
+    for backoff_err in [
+      IoError::from_os(ErrorKind::Other, emfile),
+      IoError::from_os(ErrorKind::Other, enfile),
+      IoError::from_os(ErrorKind::Other, enobufs),
+      IoError::new(ErrorKind::OutOfMemory),
+    ] {
+      let t0 = now_ns();
+      retry_accept(backoff_err)
+        .await
+        .expect("resource exhaustion error must back off and retry");
+      let elapsed = now_ns().saturating_sub(t0);
+      assert!(
+        elapsed >= ACCEPT_BACKOFF_NS,
+        "backoff error {backoff_err:?} did not sleep full backoff ({elapsed}ns)"
+      );
+    }
+
+    // 4. Acceptor::serve exits immediately on ENOTSOCK without touching subsequent connections.
+    let listener = ScriptAcceptor::new([Err(IoError::from_os(ErrorKind::Other, enotsock)), Ok(9)]);
+    let seen = Cell::new(0usize);
+    let out = listener
+      .serve(async |conn: usize| {
+        seen.set(conn);
+        Ok(())
+      })
+      .await;
+    assert_eq!(seen.get(), 0);
+    let err = out.expect_err("ENOTSOCK must exit Acceptor::serve");
+    assert_eq!(err.kind(), ErrorKind::Other);
+    assert_eq!(err.raw_os_error(), Some(enotsock));
+  });
 }
