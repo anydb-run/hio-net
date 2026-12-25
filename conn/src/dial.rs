@@ -8,7 +8,7 @@ use std::{
 use hio_dns::{Resolver, connect_happy_with};
 use hio_net::NetCore;
 use hio_tcp::{TcpSock, TcpStream};
-use hio_trait::{Domain, ErrorKind, IoError, SockCfg, TcpDriver, UdpDriver, UdsDriver};
+use hio_trait::{AsKtlsFd, Domain, ErrorKind, IoError, SockCfg, TcpDriver, UdpDriver, UdsDriver};
 use hio_uds::UnixStream;
 
 use crate::{
@@ -41,7 +41,10 @@ pub async fn dial<D: TcpDriver + UdsDriver + UdpDriver, C: FrameCodec>(
   resolver: &Resolver<D>,
   endpoint: Endpoint<'_>,
   cfg: FrameCfg,
-) -> Result<FramedStream<IoStream<D>, C>> {
+) -> Result<FramedStream<IoStream<D>, C>>
+where
+  D::Sock: AsKtlsFd,
+{
   let pool = core.shared_pool();
   let io = match endpoint {
     Endpoint::Tcp { host, port } => connect_tcp(core, resolver, host, port).await?,
@@ -60,7 +63,10 @@ pub async fn connect_tcp<D: TcpDriver + UdsDriver + UdpDriver>(
   resolver: &Resolver<D>,
   host: &str,
   port: u16,
-) -> Result<IoStream<D>> {
+) -> Result<IoStream<D>>
+where
+  D::Sock: AsKtlsFd,
+{
   let stream = if let Ok(ip) = host.parse::<IpAddr>() {
     TcpStream::connect(core, SocketAddr::new(ip, port)).await?
   } else {
@@ -172,7 +178,10 @@ pub async fn connect_tcp_with_picker<D: TcpDriver, P: SourceIpPickerSpi>(
 pub async fn connect_uds<D: TcpDriver + UdsDriver>(
   core: NetCore<D>,
   path: impl AsRef<Path>,
-) -> Result<IoStream<D>> {
+) -> Result<IoStream<D>>
+where
+  D::Sock: AsKtlsFd,
+{
   let stream = UnixStream::connect(core, path).await?;
   Ok(IoStream::Uds(stream))
 }

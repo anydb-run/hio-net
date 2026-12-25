@@ -10,7 +10,7 @@ use std::rc::Rc;
 use hio_buf::BufPool;
 use hio_exec::timeout;
 use hio_tcp::TcpStream;
-use hio_trait::{AsyncReadRent, AsyncReadable, AsyncWriteRentVec, TcpDriver, UdsDriver};
+use hio_trait::{AsKtlsFd, AsyncReadRent, AsyncReadable, AsyncWriteRentVec, TcpDriver, UdsDriver};
 
 pub use self::codec::{
   DEFAULT_FLUSH_THRESHOLD, DEFAULT_MAX_FRAME, DEFAULT_READ_CHUNK, FRAME_HEAD_MAX, Frame, FrameCfg,
@@ -668,7 +668,10 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   }
 }
 
-impl<D: TcpDriver + UdsDriver, C: FrameCodec> FramedStream<IoStream<D>, C> {
+impl<D: TcpDriver + UdsDriver, C: FrameCodec> FramedStream<IoStream<D>, C>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Dehydrates an idle channel into its transport, TLS state, and tuning.
   ///
   /// # Errors

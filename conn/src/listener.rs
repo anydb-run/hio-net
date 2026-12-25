@@ -10,7 +10,9 @@ use std::{
 use hio_buf::BufPool;
 use hio_net::{DEFAULT_BACKLOG, NetCore, ToSockAddr};
 use hio_tcp::TcpListener;
-use hio_trait::{AsDriverSock, NetExtDriver, SockCfg, SockKeepAlive, TcpDriver, UdsDriver};
+use hio_trait::{
+  AsDriverSock, AsKtlsFd, NetExtDriver, SockCfg, SockKeepAlive, TcpDriver, UdsDriver,
+};
 use hio_uds::UnixListener;
 
 use crate::{
@@ -175,7 +177,10 @@ impl<D: TcpDriver + UdsDriver + NetExtDriver> NetListener<D> {
   /// # Errors
   ///
   /// Forwards any accept failure.
-  pub async fn accept_plain(&self) -> Result<NetConn<D>> {
+  pub async fn accept_plain(&self) -> Result<NetConn<D>>
+  where
+    D::Sock: AsKtlsFd,
+  {
     match self.accept_raw().await? {
       RawConn::Tcp(stream, peer) => Ok(NetConn::new(
         Some(peer),
@@ -195,7 +200,10 @@ impl<D: TcpDriver + UdsDriver + NetExtDriver> NetListener<D> {
   /// # Errors
   ///
   /// Returns [`Error::NotTcp`] on a UDS listener or forwards accept/TLS errors.
-  pub async fn accept_tls(&self, slot: &TlsAcceptorSlot) -> Result<NetConn<D>> {
+  pub async fn accept_tls(&self, slot: &TlsAcceptorSlot) -> Result<NetConn<D>>
+  where
+    D::Sock: AsKtlsFd,
+  {
     if matches!(&self.kind, ListenerKind::Uds { .. }) {
       return Err(Error::NotTcp);
     }

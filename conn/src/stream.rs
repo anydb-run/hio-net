@@ -7,9 +7,9 @@ use hio_buf::BufPool;
 use hio_tcp::TcpStream;
 use hio_tls::{TlsState, TlsStream};
 use hio_trait::{
-  AsDriverSock, AsyncReadManaged, AsyncReadRent, AsyncReadRentVec, AsyncReadable, AsyncWriteRent,
-  AsyncWriteRentVec, BufResult, ErrorKind, IoBuf, IoBufMut, IoError, IoResult, IoVecBuf,
-  IoVecBufMut, TcpDriver, UdsDriver,
+  AsDriverSock, AsKtlsFd, AsyncReadManaged, AsyncReadRent, AsyncReadRentVec, AsyncReadable,
+  AsyncWriteRent, AsyncWriteRentVec, BufResult, ErrorKind, IoBuf, IoBufMut, IoError, IoResult,
+  IoVecBuf, IoVecBufMut, TcpDriver, UdsDriver,
 };
 use hio_uds::UnixStream;
 
@@ -83,7 +83,10 @@ impl IdleTls {
 /// Every variant implements the `hio` ownership-lending contracts, so protocol
 /// channels see a single stream type whether the connection is TCP, a local
 /// socket, or a TCP connection upgraded to TLS.
-pub enum IoStream<D: TcpDriver + UdsDriver> {
+pub enum IoStream<D: TcpDriver + UdsDriver>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Plaintext TCP connection.
   Tcp(TcpStream<D>),
   /// Unix domain socket connection.
@@ -92,7 +95,10 @@ pub enum IoStream<D: TcpDriver + UdsDriver> {
   Tls(TlsStream<TcpStream<D>>),
 }
 
-impl<D: TcpDriver + UdsDriver> IoStream<D> {
+impl<D: TcpDriver + UdsDriver> IoStream<D>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Whether the connection negotiated TLS.
   #[inline]
   #[must_use]
@@ -147,7 +153,10 @@ impl<D: TcpDriver + UdsDriver> IoStream<D> {
   }
 }
 
-impl<D: TcpDriver + UdsDriver> AsyncReadable for IoStream<D> {
+impl<D: TcpDriver + UdsDriver> AsyncReadable for IoStream<D>
+where
+  D::Sock: AsKtlsFd,
+{
   #[inline]
   fn has_buffered_read(&self) -> bool {
     match self {
@@ -166,7 +175,10 @@ impl<D: TcpDriver + UdsDriver> AsyncReadable for IoStream<D> {
   }
 }
 
-impl<D: TcpDriver + UdsDriver> AsyncReadRent for IoStream<D> {
+impl<D: TcpDriver + UdsDriver> AsyncReadRent for IoStream<D>
+where
+  D::Sock: AsKtlsFd,
+{
   async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
     match self {
       Self::Tcp(io) => io.read(buf).await,
@@ -176,7 +188,10 @@ impl<D: TcpDriver + UdsDriver> AsyncReadRent for IoStream<D> {
   }
 }
 
-impl<D: TcpDriver + UdsDriver> AsyncReadRentVec for IoStream<D> {
+impl<D: TcpDriver + UdsDriver> AsyncReadRentVec for IoStream<D>
+where
+  D::Sock: AsKtlsFd,
+{
   async fn read_vec<B: IoVecBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
     match self {
       Self::Tcp(io) => io.read_vec(buf).await,
@@ -186,7 +201,10 @@ impl<D: TcpDriver + UdsDriver> AsyncReadRentVec for IoStream<D> {
   }
 }
 
-impl<D: TcpDriver + UdsDriver> AsyncWriteRent for IoStream<D> {
+impl<D: TcpDriver + UdsDriver> AsyncWriteRent for IoStream<D>
+where
+  D::Sock: AsKtlsFd,
+{
   async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
     match self {
       Self::Tcp(io) => io.write(buf).await,
@@ -212,7 +230,10 @@ impl<D: TcpDriver + UdsDriver> AsyncWriteRent for IoStream<D> {
   }
 }
 
-impl<D: TcpDriver + UdsDriver> AsyncWriteRentVec for IoStream<D> {
+impl<D: TcpDriver + UdsDriver> AsyncWriteRentVec for IoStream<D>
+where
+  D::Sock: AsKtlsFd,
+{
   async fn write_vec<B: IoVecBuf>(&mut self, buf: B) -> BufResult<usize, B> {
     match self {
       Self::Tcp(io) => io.write_vec(buf).await,
@@ -252,7 +273,10 @@ pub trait ManagedFrameRead {
   fn consume_managed(&mut self, _amt: usize) {}
 }
 
-impl<D: TcpDriver + UdsDriver> ManagedFrameRead for IoStream<D> {
+impl<D: TcpDriver + UdsDriver> ManagedFrameRead for IoStream<D>
+where
+  D::Sock: AsKtlsFd,
+{
   #[inline]
   fn supports_managed_read(&self) -> bool {
     matches!(self, Self::Tcp(_))
@@ -304,7 +328,7 @@ impl<D: TcpDriver> ManagedFrameRead for TcpStream<D> {
 
 impl<D: UdsDriver> ManagedFrameRead for UnixStream<D> {}
 
-impl<D: TcpDriver> ManagedFrameRead for TlsStream<TcpStream<D>> {}
+impl<D: TcpDriver> ManagedFrameRead for TlsStream<TcpStream<D>> where D::Sock: AsKtlsFd {}
 
 /// Dehydrated TCP transport and parked TLS state for idle parking.
 pub struct IdleTransport<D: TcpDriver> {
@@ -317,7 +341,10 @@ pub struct IdleTransport<D: TcpDriver> {
 }
 
 /// Protocol-agnostic network connection with peer metadata, SNI, and ALPN.
-pub struct NetConn<D: TcpDriver + UdsDriver> {
+pub struct NetConn<D: TcpDriver + UdsDriver>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Peer address; `None` for a local socket.
   pub peer: Option<SocketAddr>,
   /// Active plain, UDS, or TLS transport.
@@ -330,7 +357,10 @@ pub struct NetConn<D: TcpDriver + UdsDriver> {
   alpn: Option<Box<[u8]>>,
 }
 
-impl<D: TcpDriver + UdsDriver> NetConn<D> {
+impl<D: TcpDriver + UdsDriver> NetConn<D>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Wraps a transport into a [`NetConn`], capturing ALPN if already TLS.
   pub fn new(peer: Option<SocketAddr>, io: IoStream<D>, pool: Rc<BufPool>) -> Self {
     let alpn = io.alpn_protocol().map(Box::from);
