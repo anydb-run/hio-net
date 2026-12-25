@@ -26,7 +26,7 @@ use dns_wire::{
 #[cfg(feature = "tcp")]
 use dns_wire::{decode_tcp_frame_len, encode_tcp_frame};
 use fastrand::Rng;
-use hio_buf::{LocalBuf, LocalBufMut};
+use hio_buf::LocalBufMut;
 #[cfg(feature = "tcp")]
 use hio_buf::{ReadRentExt, WriteRentExt};
 use hio_exec::{timeout, try_now_ns};
@@ -362,6 +362,10 @@ impl<D: UdpDriver> DnsClient<D> {
       .query_udp_once(server, &norm_name, qtype, dnssec)
       .await?;
     if msg.header.is_tc() {
+      let rcode = full_rcode(&msg)?;
+      if rcode != u16::from(RCode::NoError.code()) && rcode != u16::from(RCode::NxDomain.code()) {
+        return Err(DnsError::ServerFail);
+      }
       return Err(DnsError::Truncated);
     }
     self.maybe_store(&key, &msg, mode);
@@ -421,8 +425,7 @@ impl<D: UdpDriver> DnsClient<D> {
     let pkt = tx.freeze();
     let mut rx = LocalBufMut::with_cap(EDNS_UDP_MAX as usize);
     let exchange = async {
-      let (res, back) = sock.send_to(pkt, server).await;
-      let _tx = LocalBuf::try_into_mut(back).expect("send returns its own buffer");
+      let (res, _back) = sock.send_to(pkt, server).await;
       res?;
       loop {
         rx.clear();
@@ -536,6 +539,10 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
       .query_udp_once(server, &norm_name, qtype, dnssec)
       .await?;
     let msg = if udp_msg.header.is_tc() {
+      let rcode = full_rcode(&udp_msg)?;
+      if rcode != u16::from(RCode::NoError.code()) && rcode != u16::from(RCode::NxDomain.code()) {
+        return Err(DnsError::ServerFail);
+      }
       self
         .query_tcp_once(server, &norm_name, qtype, dnssec)
         .await?

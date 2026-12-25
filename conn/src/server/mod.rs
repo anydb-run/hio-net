@@ -10,6 +10,7 @@ use core::{cell::Cell, future::Future, mem::take, time::Duration};
 use std::rc::Rc;
 
 use hio_exec::{Either, JoinHandle, select, sleep, try_spawn_local_in};
+use hio_net::retry_accept;
 use hio_sync::{
   AbortSource, AbortToken, Gate, Semaphore, TryRecvError,
   mpsc::{self, Receiver, Sender},
@@ -43,7 +44,7 @@ pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const SHUTDOWN_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Completion bursts served before the idle readiness future gets priority.
 const IDLE_FAIR_TURN: u32 = 8;
-/// Bounded pause after a transient accept or idle-wait failure.
+/// Bounded pause after an idle-wait failure.
 const SERVER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// Bounded accept/completion inbox of one core.
 const EVENT_INBOX_CAP: usize = 4096;
@@ -273,6 +274,8 @@ pub struct CoreServer<
   tx_buf: Vec<u8>,
   /// Reusable list of parked keys awaiting a batched rearm.
   rearm_buf: Vec<IdleKey>,
+  /// First fatal listener accept error reported by `accept_task`.
+  fatal_err: Option<Error>,
 }
 
 impl<D, H, K> CoreServer<D, H, K>
@@ -328,6 +331,7 @@ where
       rx_buf: vec![0_u8; 4096],
       tx_buf: Vec::new(),
       rearm_buf: Vec::new(),
+      fatal_err: None,
     })
   }
 
@@ -403,10 +407,20 @@ where
           Either::Right(Err(err)) => {
             drop(permit);
             log::debug!("hio_conn: accept failed: {err:?}");
-            if let Either::Left(()) = select(accept_stop.wait(), sleep(SERVER_RETRY_BACKOFF)).await
-            {
-              break;
-            }
+            let fatal = match err {
+              Error::Io(io_err) => match select(accept_stop.wait(), retry_accept(io_err)).await {
+                Either::Left(()) => break,
+                Either::Right(Ok(())) => continue,
+                Either::Right(Err(fatal)) => Error::Io(fatal),
+              },
+              other => other,
+            };
+            let _ = select(
+              accept_stop.wait(),
+              event_tx.send(CoreEvent::AcceptErr(fatal)),
+            )
+            .await;
+            break;
           }
         }
       }
@@ -420,7 +434,7 @@ where
     let mut idle_turn = 0_u32;
     loop {
       self.reap_event().await;
-      if self.stop.hit() {
+      if self.stop.hit() || self.fatal_err.is_some() {
         break;
       }
       self.publish_stat();
@@ -487,6 +501,9 @@ where
       }
     }
     self.shutdown_drain().await;
+    if let Some(err) = self.fatal_err.take() {
+      return Err(err);
+    }
     Ok(())
   }
 
@@ -571,6 +588,9 @@ where
         self.spawn_raw(raw, permit, shutdown, handshake).await;
       }
       CoreEvent::Done(end) => self.handle_done(end).await,
+      CoreEvent::AcceptErr(err) => {
+        self.fatal_err.get_or_insert(err);
+      }
     }
   }
 

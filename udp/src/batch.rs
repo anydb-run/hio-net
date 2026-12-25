@@ -172,6 +172,13 @@ impl<B: IoBuf> UdpSendBatch<B> {
     self.addr_li.clear();
     self.head = 0;
   }
+
+  /// Consumes the queue and yields every queued payload buffer, skipping any
+  /// prefix already committed via [`UdpSendBatch::drain_front`].
+  #[inline]
+  pub fn into_bufs(self) -> impl Iterator<Item = B> {
+    self.buf_li.into_iter().skip(self.head)
+  }
 }
 
 impl<B: IoBuf> Default for UdpSendBatch<B> {

@@ -320,6 +320,52 @@ fn drain_front_keeps_the_unsent_tail() {
 }
 
 #[test]
+fn send_batch_into_bufs_skips_drained_prefix_and_recovers_sent_bufs() {
+  let (driver, core) = new_core();
+  let sender = bind_one(&core);
+  let receiver = bind_one(&core);
+  let receiver_addr = receiver.local_addr().expect("receiver address");
+
+  let mut batch = UdpSendBatch::<PooledBuf>::new();
+  for seq in 0..4 {
+    batch
+      .push(pooled(&core, &pkt_payload(seq)), receiver_addr)
+      .expect("queue a datagram");
+  }
+  batch.drain_front(2);
+  let tail: Vec<_> = batch.into_bufs().collect();
+  assert_eq!(tail.len(), 2);
+  assert_eq!(tail[0].as_slice(), pkt_payload(2).as_slice());
+  assert_eq!(tail[1].as_slice(), pkt_payload(3).as_slice());
+
+  let mut empty = UdpSendBatch::<PooledBuf>::new();
+  for seq in 0..2 {
+    empty
+      .push(pooled(&core, &pkt_payload(seq)), receiver_addr)
+      .expect("queue");
+  }
+  empty.drain_front(2);
+  assert_eq!(empty.into_bufs().count(), 0);
+
+  let mut send_back = UdpSendBatch::<PooledBuf>::new();
+  for seq in 4..7 {
+    send_back
+      .push(pooled(&core, &pkt_payload(seq)), receiver_addr)
+      .expect("queue");
+  }
+  let (res, returned) = block_on_steps(sender.send_batch(send_back), || {
+    let _ = driver.tick();
+  });
+  let sent = res.expect("send_batch");
+  assert_eq!(sent, 3);
+  let recovered: Vec<_> = returned.into_bufs().collect();
+  assert_eq!(recovered.len(), 3);
+  for (idx, buf) in recovered.iter().enumerate() {
+    assert_eq!(buf.as_slice(), pkt_payload(4 + idx).as_slice());
+  }
+}
+
+#[test]
 fn fast_path_drains_burst() {
   let (_driver, core) = new_core();
   let sender = bind_one(&core);

@@ -16,12 +16,12 @@ use hio_conn::{
   ListenerCfg, NetListener, OverlayReader, OverlayWriter, ProtocolServer, RawConn, Result,
   ResumedConn, RunOutcome, Shutdown, TlsSource, TlsSourceTable, decode_be_u32,
 };
-use hio_exec::{Executor, sleep, spawn_local};
+use hio_exec::{Executor, now_ns, sleep, spawn_local, timeout};
 use hio_mock::MockDriver;
 use hio_net::NetCore;
 use hio_sync::{AbortSource, AbortToken};
 use hio_tcp::TcpStream;
-use hio_trait::{DriverCfg, IdleEvent};
+use hio_trait::{DriverCfg, ErrorKind, IdleEvent};
 
 /// Test codec: `[tag: u8][total_len: be u32][body...]`.
 struct TestCodec;
@@ -888,4 +888,87 @@ fn idle_slot_observer_tracks_insert_and_remove() {
     log.borrow().events,
     vec![(1, k1, 11), (1, k2, 22), (2, k1, 11), (2, k2, 22)]
   );
+}
+
+#[test]
+fn core_server_transient_accept_errors_retry_without_backoff_sleep() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let listener =
+      NetListener::bind_tcp(core.clone(), "127.0.0.1:0", ListenerCfg::default()).expect("bind");
+    let addr = listener.tcp_addr().expect("addr");
+
+    let stop = Shutdown::new();
+    let proto = EchoProtocol {
+      inline_cnt: Rc::new(Cell::new(0)),
+      cancel_hit: Rc::new(Cell::new(0)),
+    };
+    let hook = EchoHook {
+      closed_cnt: Rc::new(Cell::new(0)),
+      shutdown_cnt: Rc::new(Cell::new(0)),
+      idle_shutdown_li: Rc::new(RefCell::new(Vec::new())),
+    };
+    let cfg = CoreCfg {
+      idle_sweep: Duration::from_secs(60),
+      ..CoreCfg::default()
+    };
+    let srv = CoreServer::build(listener, proto, hook, cfg, stop.clone()).expect("build");
+
+    // Inject consecutive transient handshake-reset/abort errors before any connection arrives.
+    driver.inject_accept_err(ErrorKind::ConnectionAborted);
+    driver.inject_accept_err(ErrorKind::ConnectionReset);
+    let start_ns = now_ns();
+
+    let srv_task = spawn_local(async move { srv.run().await });
+    let mut sock = TcpStream::connect(core, addr).await.expect("connect");
+    let (wres, _) = sock.write_all(b"ECHO".to_vec()).await;
+    wres.expect("write ECHO");
+    let (rres, echo) = sock.read_exact(vec![0_u8; 4]).await;
+    rres.expect("read ECHO");
+    assert_eq!(&echo, b"ECHO");
+
+    let elapsed_ns = now_ns().saturating_sub(start_ns);
+    assert!(
+      elapsed_ns < 50_000_000,
+      "transient accept errors must retry without 100ms sleep (elapsed_ns={elapsed_ns})"
+    );
+
+    stop.trigger();
+    srv_task.await.expect("join").expect("clean shutdown");
+  });
+}
+
+#[test]
+fn core_server_fatal_accept_error_exits_and_surfaces_io_error() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let listener =
+      NetListener::bind_tcp(core, "127.0.0.1:0", ListenerCfg::default()).expect("bind");
+    let stop = Shutdown::new();
+    let proto = EchoProtocol {
+      inline_cnt: Rc::new(Cell::new(0)),
+      cancel_hit: Rc::new(Cell::new(0)),
+    };
+    let closed_cnt = Rc::new(Cell::new(0));
+    let hook = EchoHook {
+      closed_cnt: Rc::clone(&closed_cnt),
+      shutdown_cnt: Rc::new(Cell::new(0)),
+      idle_shutdown_li: Rc::new(RefCell::new(Vec::new())),
+    };
+    let srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), stop).expect("build");
+
+    driver.inject_accept_err(ErrorKind::InvalidInput);
+    let outcome = timeout(Duration::from_millis(50), srv.run())
+      .await
+      .expect("fatal accept error must exit server loop immediately");
+    match outcome {
+      Err(Error::Io(io_err)) => assert_eq!(io_err.kind(), ErrorKind::InvalidInput),
+      other => panic!("expected Err(Error::Io(InvalidInput)), got {other:?}"),
+    }
+    assert_eq!(closed_cnt.get(), 0);
+  });
 }

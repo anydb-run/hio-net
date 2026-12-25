@@ -8,6 +8,7 @@ use hio_trait::{TcpDriver, UdsDriver};
 
 use super::{CoreHook, HandshakeOutcome, ProtocolServer, RunOutcome};
 use crate::{
+  error::Error,
   idle::{IdleParkReq, ResumedConn},
   stream::RawConn,
 };
@@ -96,6 +97,8 @@ pub(super) enum CoreEvent<D: TcpDriver + UdsDriver, I> {
   Incoming(IncomingConn<D>),
   /// One finished session waiting for main-loop bookkeeping.
   Done(SessionEnd<D, I>),
+  /// Fatal listener accept failure terminating the server loop.
+  AcceptErr(Error),
 }
 
 /// Protocol handler and lifecycle hook shared by one spawned session task.

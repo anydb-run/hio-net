@@ -10,6 +10,12 @@
 
 use core::{fmt::Display, future::Future, marker::PhantomData, result::Result as CoreResult};
 #[cfg(feature = "tcp")]
+use core::{
+  future::poll_fn,
+  pin::{Pin, pin},
+  task::Poll,
+};
+#[cfg(feature = "tcp")]
 use std::net::TcpListener as StdTcpListener;
 use std::{
   mem,
@@ -17,15 +23,15 @@ use std::{
   time::Duration,
 };
 
+#[cfg(feature = "tcp")]
+use dns_wire::decode_tcp_frame_len;
 use dns_wire::{
   CLASS_IN, EDNS_UDP_MAX, HEADER_LEN, Header, Message, QType, Question, RCode, RData,
   ResourceRecord, hinfo_rfc8482, normalize_name,
 };
 #[cfg(feature = "tcp")]
-use dns_wire::{decode_tcp_frame_len, encode_tcp_frame};
+use hio_buf::{IoBufMutExt, ReadRentExt, WriteRentExt};
 use hio_buf::{LocalBuf, LocalBufMut};
-#[cfg(feature = "tcp")]
-use hio_buf::{ReadRentExt, WriteRentExt};
 #[cfg(feature = "tcp")]
 use hio_exec::timeout;
 use hio_exec::{Either, select, try_now_ns};
@@ -34,7 +40,7 @@ use hio_sync::AbortToken;
 #[cfg(feature = "tcp")]
 use hio_tcp::{TcpListener, TcpStream};
 #[cfg(feature = "tcp")]
-use hio_trait::{ErrorKind, TcpDriver};
+use hio_trait::{ErrorKind, IoResult, TcpDriver};
 use hio_trait::{NS_PER_SEC, NetStdDriver, UdpDriver};
 use hio_udp::UdpSock;
 use ihash::hash64;
@@ -51,6 +57,11 @@ const RRL_SLOT_CNT: usize = 1024;
 const RFC8482_TTL: u32 = 3600;
 /// Default idle timeout for TCP connections carrying DNS frames.
 const DEFAULT_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default maximum concurrent DNS-over-TCP connections served per core.
+const DEFAULT_MAX_TCP_CONNS: usize = 256;
+/// Maximum inbound DNS-over-TCP query frame size accepted per message.
+#[cfg(feature = "tcp")]
+const MAX_TCP_QUERY_LEN: usize = 4096;
 
 /// Normalized query handed to [`DnsZoneSpi::lookup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +157,8 @@ pub struct DnsServerCfg {
   pub rrl_per_sec: u32,
   /// Idle timeout enforced between framed queries on one TCP connection.
   pub tcp_idle_timeout: Duration,
+  /// Maximum concurrent DNS-over-TCP connections served per core.
+  pub max_tcp_conns: usize,
 }
 
 impl Default for DnsServerCfg {
@@ -155,6 +168,7 @@ impl Default for DnsServerCfg {
       max_udp_payload: EDNS_UDP_MAX,
       rrl_per_sec: 0,
       tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
+      max_tcp_conns: DEFAULT_MAX_TCP_CONNS,
     }
   }
 }
@@ -470,10 +484,21 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
       tx.put_slice(&wire);
       let pkt = mem::take(&mut tx).freeze();
       let (_send_res, back) = sock.send_to(pkt, client).await;
-      tx = LocalBuf::try_into_mut(back).expect("send returns its own buffer");
+      tx = match LocalBuf::try_into_mut(back) {
+        Ok(buf) => buf,
+        Err(_) => LocalBufMut::with_cap(rx_cap),
+      };
     }
   }
 }
+
+/// Type-erased per-connection DNS-over-TCP future driven concurrently by `serve_tcp`.
+#[cfg(feature = "tcp")]
+type TcpConnFut<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+/// Type-erased listener accept future used inside `serve_tcp`.
+#[cfg(feature = "tcp")]
+type TcpAcceptFut<'a, D> = Pin<Box<dyn Future<Output = IoResult<(TcpStream<D>, SocketAddr)>> + 'a>>;
 
 #[cfg(feature = "tcp")]
 impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
@@ -504,16 +529,58 @@ impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
     cfg: DnsServerCfg,
     stop: &AbortToken,
   ) -> Result<()> {
-    loop {
-      if stop.is_aborted() {
-        return Ok(());
-      }
-      let (stream, client) = match select(stop.aborted(), listener.accept()).await {
-        Either::Left(_) => return Ok(()),
-        Either::Right(res) => res?,
-      };
-      let _ = serve_tcp_conn(stream, client, zone, cfg, stop).await;
+    let max_conns = cfg.max_tcp_conns.max(1);
+    let mut conn_li: Vec<TcpConnFut<'_>> = Vec::new();
+    let mut accept_fut: Option<TcpAcceptFut<'_, D>> = None;
+    let mut stop_fut = pin!(stop.aborted());
+    let mut stopped = stop.is_aborted();
+    if stopped {
+      return Ok(());
     }
+
+    poll_fn(|cx| {
+      if !stopped && (stop.is_aborted() || stop_fut.as_mut().poll(cx).is_ready()) {
+        stopped = true;
+        accept_fut = None;
+      }
+
+      let mut idx = 0;
+      while idx < conn_li.len() {
+        if conn_li[idx].as_mut().poll(cx).is_ready() {
+          drop(conn_li.swap_remove(idx));
+        } else {
+          idx += 1;
+        }
+      }
+
+      if !stopped {
+        while conn_li.len() < max_conns {
+          let fut = accept_fut.get_or_insert_with(|| Box::pin(listener.accept()));
+          match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok((stream, client))) => {
+              accept_fut = None;
+              let mut conn = Box::pin(async move {
+                let _ = serve_tcp_conn(stream, client, zone, cfg, stop).await;
+              });
+              if conn.as_mut().poll(cx).is_pending() {
+                conn_li.push(conn);
+              }
+            }
+            Poll::Ready(Err(err)) => {
+              accept_fut = None;
+              return Poll::Ready(Err(DnsError::from(err)));
+            }
+            Poll::Pending => break,
+          }
+        }
+      }
+
+      if stopped && conn_li.is_empty() {
+        return Poll::Ready(Ok(()));
+      }
+      Poll::Pending
+    })
+    .await
   }
 }
 
@@ -526,17 +593,20 @@ async fn serve_tcp_conn<D: TcpDriver, Z: DnsZoneSpi>(
   cfg: DnsServerCfg,
   stop: &AbortToken,
 ) -> Result<()> {
+  let mut rx_len = LocalBufMut::with_cap(2);
+  let mut rx_body = LocalBufMut::with_cap(usize::from(EDNS_UDP_MAX));
   let mut tx = LocalBufMut::with_cap(usize::from(EDNS_UDP_MAX));
   loop {
     if stop.is_aborted() {
       return Ok(());
     }
+    rx_len.clear();
     let read_len = timeout(
       cfg.tcp_idle_timeout,
-      select(stop.aborted(), stream.read_exact(LocalBufMut::with_cap(2))),
+      select(stop.aborted(), stream.read_exact(mem::take(&mut rx_len))),
     )
     .await;
-    let len_buf = match read_len {
+    rx_len = match read_len {
       Err(_) | Ok(Either::Left(_)) => return Ok(()),
       Ok(Either::Right((Err(err), _))) if err.kind() == ErrorKind::UnexpectedEof => {
         return Ok(());
@@ -546,40 +616,52 @@ async fn serve_tcp_conn<D: TcpDriver, Z: DnsZoneSpi>(
         buf
       }
     };
-    let msg_len = match decode_tcp_frame_len(len_buf.as_slice()) {
-      Ok(len) => len,
-      Err(_) => return Err(DnsError::MalformedPkt),
+    let msg_len = match decode_tcp_frame_len(rx_len.as_slice()) {
+      Ok(len) if len <= MAX_TCP_QUERY_LEN => len,
+      _ => return Err(DnsError::MalformedPkt),
+    };
+    rx_body.clear();
+    if rx_body.cap() < msg_len {
+      rx_body.reserve(msg_len);
+    }
+    let Ok(body_view) = mem::take(&mut rx_body).try_slice_mut(0..msg_len) else {
+      return Err(DnsError::MalformedPkt);
     };
     let read_body = timeout(
       cfg.tcp_idle_timeout,
-      select(
-        stop.aborted(),
-        stream.read_exact(LocalBufMut::with_cap(msg_len)),
-      ),
+      select(stop.aborted(), stream.read_exact(body_view)),
     )
     .await;
-    let body_buf = match read_body {
+    rx_body = match read_body {
       Err(_) | Ok(Either::Left(_)) => return Ok(()),
-      Ok(Either::Right((res, buf))) => {
+      Ok(Either::Right((res, slice))) => {
         res?;
-        buf
+        slice.into_inner()
       }
     };
-    let raw = &body_buf.as_slice()[..msg_len];
+    let raw = &rx_body.as_slice()[..msg_len];
     let Some((resp, ..)) = build_response(raw, client, true, zone, cfg).await else {
       continue;
     };
     let Ok(wire) = resp.encode() else {
       continue;
     };
-    let Ok(framed) = encode_tcp_frame(&wire) else {
+    let Ok(frame_len) = u16::try_from(wire.len()) else {
       continue;
     };
+    if frame_len == 0 {
+      continue;
+    }
     tx.clear();
-    tx.put_slice(&framed);
+    tx.reserve(2 + wire.len());
+    tx.put_slice(&frame_len.to_be_bytes());
+    tx.put_slice(&wire);
     let pkt = mem::take(&mut tx).freeze();
     let (res, back) = stream.write_all(pkt).await;
-    tx = LocalBuf::try_into_mut(back).expect("write returns its own buffer");
+    tx = match LocalBuf::try_into_mut(back) {
+      Ok(buf) => buf,
+      Err(_) => LocalBufMut::with_cap(usize::from(EDNS_UDP_MAX)),
+    };
     res?;
   }
 }
