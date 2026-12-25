@@ -505,13 +505,6 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
   }
 }
 
-/// Type-erased per-connection DNS-over-TCP future driven concurrently by `serve_tcp`.
-///
-/// Retaining borrowed `&Z` and `&AbortToken` in `serve_tcp` prevents `spawn_local`;
-/// a follow-up signature alignment (`Rc<Z>` + owned `AbortToken`) can switch to `Semaphore` + `spawn_local`.
-#[cfg(feature = "tcp")]
-type TcpConnFut<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
-
 /// Returns a `None` slot typed to match the future returned by `retry_accept`.
 #[cfg(feature = "tcp")]
 const fn typed_none<A, F>(_: fn(A) -> F) -> Option<F> {
@@ -549,77 +542,99 @@ impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
     cfg: DnsServerCfg,
     stop: &AbortToken,
   ) -> Result<()> {
-    let max_conns = cfg.max_tcp_conns.max(1);
-    let mut conn_li: Vec<TcpConnFut<'_>> = Vec::new();
-    let mut stop_fut = pin!(stop.aborted());
-    let mut accept_slot = pin!(None);
-    let mut retry_slot = pin!(typed_none(retry_accept));
-    let mut stopped = stop.is_aborted();
-    if stopped {
-      return Ok(());
+    drive_tcp_accept(
+      listener,
+      cfg.max_tcp_conns.max(1),
+      stop,
+      |stream, client| serve_tcp_conn(stream, client, zone, cfg, stop),
+    )
+    .await
+  }
+}
+
+/// Drives concrete monomorphized per-connection futures without `dyn Future`
+/// dispatch while honouring `max_conns`, [`hio_net::retry_accept`], and `stop`.
+#[cfg(feature = "tcp")]
+async fn drive_tcp_accept<D, F, C>(
+  listener: TcpListener<D>,
+  max_conns: usize,
+  stop: &AbortToken,
+  mut make_conn: C,
+) -> Result<()>
+where
+  D: TcpDriver,
+  F: Future<Output = Result<()>>,
+  C: FnMut(TcpStream<D>, SocketAddr) -> F,
+{
+  let mut conn_li: Vec<Pin<Box<F>>> = Vec::new();
+  let mut stop_fut = pin!(stop.aborted());
+  let mut accept_slot = pin!(None);
+  let mut retry_slot = pin!(typed_none(retry_accept));
+  let mut stopped = stop.is_aborted();
+  if stopped {
+    return Ok(());
+  }
+
+  poll_fn(|cx| {
+    if !stopped && (stop.is_aborted() || stop_fut.as_mut().poll(cx).is_ready()) {
+      stopped = true;
+      accept_slot.set(None);
+      retry_slot.set(None);
     }
 
-    poll_fn(|cx| {
-      if !stopped && (stop.is_aborted() || stop_fut.as_mut().poll(cx).is_ready()) {
-        stopped = true;
-        accept_slot.set(None);
-        retry_slot.set(None);
-      }
-
-      let mut idx = 0;
-      while idx < conn_li.len() {
-        match conn_li[idx].as_mut().poll(cx) {
-          Poll::Ready(_) => {
-            drop(conn_li.swap_remove(idx));
-          }
-          Poll::Pending => {
-            idx += 1;
-          }
+    let mut idx = 0;
+    while idx < conn_li.len() {
+      match conn_li[idx].as_mut().poll(cx) {
+        Poll::Ready(_) => {
+          drop(conn_li.swap_remove(idx));
+        }
+        Poll::Pending => {
+          idx += 1;
         }
       }
+    }
 
-      if !stopped {
-        while conn_li.len() < max_conns {
-          if let Some(retry_fut) = retry_slot.as_mut().as_pin_mut() {
-            match retry_fut.poll(cx) {
-              Poll::Ready(Ok(())) => retry_slot.set(None),
-              Poll::Ready(Err(fatal)) => {
-                retry_slot.set(None);
-                return Poll::Ready(Err(DnsError::from(fatal)));
-              }
-              Poll::Pending => break,
-            }
-          }
-          if accept_slot.as_ref().get_ref().is_none() {
-            accept_slot.set(Some(listener.accept()));
-          }
-          let Some(accept_fut) = accept_slot.as_mut().as_pin_mut() else {
-            break;
-          };
-          match accept_fut.poll(cx) {
-            Poll::Ready(Ok((stream, client))) => {
-              accept_slot.set(None);
-              let mut conn = Box::pin(serve_tcp_conn(stream, client, zone, cfg, stop));
-              if conn.as_mut().poll(cx).is_pending() {
-                conn_li.push(conn);
-              }
-            }
-            Poll::Ready(Err(err)) => {
-              accept_slot.set(None);
-              retry_slot.set(Some(retry_accept(err)));
+    if !stopped {
+      while conn_li.len() < max_conns {
+        if let Some(retry_fut) = retry_slot.as_mut().as_pin_mut() {
+          match retry_fut.poll(cx) {
+            Poll::Ready(Ok(())) => retry_slot.set(None),
+            Poll::Ready(Err(fatal)) => {
+              retry_slot.set(None);
+              return Poll::Ready(Err(DnsError::from(fatal)));
             }
             Poll::Pending => break,
           }
         }
+        if accept_slot.as_ref().get_ref().is_none() {
+          accept_slot.set(Some(listener.accept()));
+        }
+        let Some(accept_fut) = accept_slot.as_mut().as_pin_mut() else {
+          break;
+        };
+        match accept_fut.poll(cx) {
+          Poll::Ready(Ok((stream, client))) => {
+            accept_slot.set(None);
+            let mut conn = Box::pin(make_conn(stream, client));
+            if conn.as_mut().poll(cx).is_pending() {
+              conn_li.push(conn);
+            }
+          }
+          Poll::Ready(Err(err)) => {
+            accept_slot.set(None);
+            retry_slot.set(Some(retry_accept(err)));
+          }
+          Poll::Pending => break,
+        }
       }
+    }
 
-      if stopped && conn_li.is_empty() {
-        return Poll::Ready(Ok(()));
-      }
-      Poll::Pending
-    })
-    .await
-  }
+    if stopped && conn_li.is_empty() {
+      return Poll::Ready(Ok(()));
+    }
+    Poll::Pending
+  })
+  .await
 }
 
 /// Processes pipelined DNS-over-TCP frames on one accepted connection.
