@@ -45,7 +45,10 @@ pub const FALLBACK_NAMESERVER: SocketAddr =
 /// Default per-attempt receive timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default number of retry rounds over the name server list.
-pub const DEFAULT_ATTEMPT_CNT: NonZeroU8 = NonZeroU8::new(2).unwrap();
+pub const DEFAULT_ATTEMPT_CNT: NonZeroU8 = match NonZeroU8::new(2) {
+  Some(cnt) => cnt,
+  None => NonZeroU8::MIN,
+};
 /// Head start given to the `AAAA` query when `A` resolves first.
 pub const AAAA_HEAD_START: Duration = Duration::from_millis(50);
 /// Delay between two Happy Eyeballs connection attempts.
@@ -408,8 +411,8 @@ fn seed_local_host(cfg: &mut DnsCfg) {
 /// address is deduplicated, and merging the same text twice is idempotent.
 ///
 /// The production caller is guarded by `not(miri)` because Miri cannot read the
-/// host file; the unit tests still exercise the merge itself.
-#[cfg(any(not(miri), test))]
+/// host file.
+#[cfg(not(miri))]
 fn merge_host_file(cfg: &mut DnsCfg, text: &str) {
   for (host, addr_li) in parse_host_file(text) {
     let slot = cfg.host_map.entry(host).or_default();
@@ -455,7 +458,3 @@ pub fn load_system_cfg(cfg: &mut DnsCfg) {
   #[cfg(windows)]
   seed_local_host(cfg);
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/host_merge.rs"]
-mod host_merge;

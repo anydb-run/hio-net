@@ -24,10 +24,16 @@ use hio_exec::{ReclaimSlot, WeakReclaim};
 use hio_trait::{IoResult, NetDriver, ReclaimHook};
 
 /// Buffers a fresh [`NetBufPool`] asks its driver to create.
-pub const DEFAULT_DRIVER_BUF_CAP: NonZeroU16 = NonZeroU16::new(64).unwrap();
+pub const DEFAULT_DRIVER_BUF_CAP: NonZeroU16 = match NonZeroU16::new(64) {
+  Some(cap) => cap,
+  None => NonZeroU16::MIN,
+};
 
 /// Bytes in one driver buffer of a fresh [`NetBufPool`].
-pub const DEFAULT_DRIVER_BUF_LEN: NonZeroU32 = NonZeroU32::new(4096).unwrap();
+pub const DEFAULT_DRIVER_BUF_LEN: NonZeroU32 = match NonZeroU32::new(4096) {
+  Some(len) => len,
+  None => NonZeroU32::MIN,
+};
 
 /// Sizes requested when a [`NetBufPool`] creates its two backing pools.
 ///

@@ -12,7 +12,7 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  future::Future,
+  future::{Future, poll_fn},
   io,
   mem::size_of,
   net::{SocketAddr, TcpStream, UdpSocket},
@@ -26,7 +26,7 @@ use std::{
 };
 
 use hio_buf::{PoolCfg, SizeClass};
-use hio_exec::{CoreContext, RECLAIM_INTERVAL_NS};
+use hio_exec::{CoreContext, Executor, RECLAIM_INTERVAL_NS};
 use hio_mock::{MockDriver, MockUnboundSock};
 use hio_net::*;
 use hio_trait::{
@@ -623,4 +623,65 @@ fn accept_loop_retries_a_connection_lost_during_accept() {
     out.expect_err("an invalid accept ends the loop").kind(),
     ErrorKind::InvalidInput
   );
+}
+
+#[test]
+fn local_wake_set_only_polls_woken_slots_and_guards_dropped_slots() {
+  let wake_set = LocalWakeSet::new();
+  let mut slots = Vec::with_capacity(1000);
+  let mut poll_cnt = Vec::with_capacity(1000);
+  let mut stored_wakers = Vec::with_capacity(1000);
+
+  for idx in 0..1000 {
+    let slot = wake_set.alloc_slot(idx);
+    stored_wakers.push(slot.waker().clone());
+    slots.push(Some(slot));
+    poll_cnt.push(0usize);
+  }
+
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(driver);
+  let rounds = Rc::new(Cell::new(0usize));
+  let rounds_ref = Rc::clone(&rounds);
+  exec.block_on(async {
+    let mut round = 0usize;
+    let fut = poll_fn(|cx| {
+      wake_set.arm_parent(cx.waker());
+      let mut ready = Vec::new();
+      wake_set.drain_ready(&mut ready);
+      for &idx in &ready {
+        if let Some(slot) = slots[idx].as_ref() {
+          LocalWakeSet::prepare_poll(slot);
+          poll_cnt[idx] += 1;
+        }
+      }
+      round += 1;
+      if round == 1 {
+        stored_wakers[999].wake_by_ref();
+        stored_wakers[999].wake_by_ref();
+        Poll::Pending
+      } else if round == 2 {
+        // Drop slot 0 before waking its cloned waker; stale wake must not enqueue slot 0.
+        slots[0] = None;
+        stored_wakers[0].wake_by_ref();
+        stored_wakers[500].wake_by_ref();
+        Poll::Pending
+      } else {
+        rounds_ref.set(round);
+        Poll::Ready(())
+      }
+    });
+    fut.await;
+  });
+
+  assert_eq!(rounds.get(), 3);
+  assert_eq!(poll_cnt[0], 0, "dropped slot must ignore stale wake");
+  assert_eq!(poll_cnt[500], 1, "woken slot 500 must be polled once");
+  assert_eq!(
+    poll_cnt[999], 1,
+    "duplicate wakes before poll must coalesce into one poll"
+  );
+  let total_idle: usize =
+    poll_cnt[1..500].iter().sum::<usize>() + poll_cnt[501..999].iter().sum::<usize>();
+  assert_eq!(total_idle, 0, "idle slots must never be polled");
 }

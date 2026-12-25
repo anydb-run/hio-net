@@ -15,7 +15,7 @@ use core::{
 use core::{
   future::poll_fn,
   pin::{Pin, pin},
-  task::Poll,
+  task::{Context, Poll},
 };
 #[cfg(feature = "tcp")]
 use std::net::TcpListener as StdTcpListener;
@@ -39,7 +39,7 @@ use hio_exec::timeout;
 use hio_exec::{Either, select, try_now_ns};
 use hio_net::NetCore;
 #[cfg(feature = "tcp")]
-use hio_net::retry_accept;
+use hio_net::{LocalWakeSet, WakeSlot, retry_accept};
 use hio_sync::AbortToken;
 #[cfg(feature = "tcp")]
 use hio_tcp::{TcpListener, TcpStream};
@@ -552,6 +552,14 @@ impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
   }
 }
 
+/// Per-connection slot pairing its wakeup guard before the pinned future so
+/// dropping an entry disables wakers before releasing connection resources.
+#[cfg(feature = "tcp")]
+struct ConnSlot<F> {
+  slot: WakeSlot,
+  fut: Pin<Box<F>>,
+}
+
 /// Drives concrete monomorphized per-connection futures without `dyn Future`
 /// dispatch while honouring `max_conns`, [`hio_net::retry_accept`], and `stop`.
 #[cfg(feature = "tcp")]
@@ -566,7 +574,11 @@ where
   F: Future<Output = Result<()>>,
   C: FnMut(TcpStream<D>, SocketAddr) -> F,
 {
-  let mut conn_li: Vec<Pin<Box<F>>> = Vec::new();
+  let wake_set = LocalWakeSet::new();
+  let mut slot_li: Vec<Option<ConnSlot<F>>> = Vec::new();
+  let mut free_li: Vec<usize> = Vec::new();
+  let mut ready_li: Vec<usize> = Vec::new();
+  let mut active_cnt: usize = 0;
   let mut stop_fut = pin!(stop.aborted());
   let mut accept_slot = pin!(None);
   let mut retry_slot = pin!(typed_none(retry_accept));
@@ -582,20 +594,27 @@ where
       retry_slot.set(None);
     }
 
-    let mut idx = 0;
-    while idx < conn_li.len() {
-      match conn_li[idx].as_mut().poll(cx) {
-        Poll::Ready(_) => {
-          drop(conn_li.swap_remove(idx));
-        }
-        Poll::Pending => {
-          idx += 1;
-        }
+    wake_set.arm_parent(cx.waker());
+    wake_set.drain_ready(&mut ready_li);
+    for &idx in &ready_li {
+      let Some(entry) = slot_li.get_mut(idx).and_then(Option::as_mut) else {
+        continue;
+      };
+      LocalWakeSet::prepare_poll(&entry.slot);
+      let mut slot_cx = Context::from_waker(entry.slot.waker());
+      if entry.fut.as_mut().poll(&mut slot_cx).is_ready() {
+        slot_li[idx] = None;
+        free_li.push(idx);
+        active_cnt -= 1;
       }
+    }
+    if active_cnt == 0 && !slot_li.is_empty() {
+      slot_li.clear();
+      free_li.clear();
     }
 
     if !stopped {
-      while conn_li.len() < max_conns {
+      while active_cnt < max_conns {
         if let Some(retry_fut) = retry_slot.as_mut().as_pin_mut() {
           match retry_fut.poll(cx) {
             Poll::Ready(Ok(())) => retry_slot.set(None),
@@ -615,9 +634,23 @@ where
         match accept_fut.poll(cx) {
           Poll::Ready(Ok((stream, client))) => {
             accept_slot.set(None);
-            let mut conn = Box::pin(make_conn(stream, client));
-            if conn.as_mut().poll(cx).is_pending() {
-              conn_li.push(conn);
+            let slot_idx = match free_li.pop() {
+              Some(idx) => idx,
+              None => {
+                let idx = slot_li.len();
+                slot_li.push(None);
+                idx
+              }
+            };
+            let slot = wake_set.alloc_slot(slot_idx);
+            let mut fut = Box::pin(make_conn(stream, client));
+            let mut slot_cx = Context::from_waker(slot.waker());
+            if fut.as_mut().poll(&mut slot_cx).is_pending() {
+              slot_li[slot_idx] = Some(ConnSlot { slot, fut });
+              active_cnt += 1;
+            } else {
+              drop(slot);
+              free_li.push(slot_idx);
             }
           }
           Poll::Ready(Err(err)) => {
@@ -629,7 +662,7 @@ where
       }
     }
 
-    if stopped && conn_li.is_empty() {
+    if stopped && active_cnt == 0 {
       return Poll::Ready(Ok(()));
     }
     Poll::Pending

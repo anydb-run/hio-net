@@ -35,7 +35,10 @@ use crate::error::{Result, UdpError};
 pub const BATCH_CAP: usize = GSO_SEG_CAP;
 
 /// Non-zero form of [`BATCH_CAP`], used by the default constructor.
-const BATCH_CAP_NZ: NonZeroUsize = NonZeroUsize::new(BATCH_CAP).unwrap();
+const BATCH_CAP_NZ: NonZeroUsize = match NonZeroUsize::new(BATCH_CAP) {
+  Some(cap) => cap,
+  None => NonZeroUsize::MIN,
+};
 
 /// Metadata entry of a slot that holds no datagram.
 const EMPTY_META: UdpPktMeta = UdpPktMeta {

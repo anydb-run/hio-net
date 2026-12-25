@@ -492,7 +492,7 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
         }
       }
     }
-    Err(last_err.expect("a non-empty name server list records one failure per round"))
+    Err(last_err.unwrap_or(DnsError::NoNameServer))
   }
 
   /// Returns a fresh transaction identifier.

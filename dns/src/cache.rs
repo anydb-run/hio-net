@@ -167,45 +167,44 @@ impl CacheInner {
   }
 
   /// Borrows live slot `idx`.
-  fn node(&self, idx: usize) -> &CacheNode {
-    self.node_li[idx]
-      .as_ref()
-      .expect("a live index names a live slot")
+  fn node(&self, idx: usize) -> Option<&CacheNode> {
+    self.node_li.get(idx).and_then(Option::as_ref)
   }
 
   /// Mutably borrows live slot `idx`.
-  fn node_mut(&mut self, idx: usize) -> &mut CacheNode {
-    self.node_li[idx]
-      .as_mut()
-      .expect("a live index names a live slot")
+  fn node_mut(&mut self, idx: usize) -> Option<&mut CacheNode> {
+    self.node_li.get_mut(idx).and_then(Option::as_mut)
   }
 
   /// Unlinks slot `idx` from the LRU chain.
   fn detach(&mut self, idx: usize) {
-    let node = self.node(idx);
-    let (prev, next) = (node.prev, node.next);
+    let Some((prev, next)) = self.node(idx).map(|node| (node.prev, node.next)) else {
+      return;
+    };
     if prev == NIL {
       self.head = next;
-    } else {
-      self.node_mut(prev).next = next;
+    } else if let Some(prev_node) = self.node_mut(prev) {
+      prev_node.next = next;
     }
     if next == NIL {
       self.tail = prev;
-    } else {
-      self.node_mut(next).prev = prev;
+    } else if let Some(next_node) = self.node_mut(next) {
+      next_node.prev = prev;
     }
   }
 
   /// Links slot `idx` at the most recently used end.
   fn push_front(&mut self, idx: usize) {
     let head = self.head;
-    let node = self.node_mut(idx);
+    let Some(node) = self.node_mut(idx) else {
+      return;
+    };
     node.prev = NIL;
     node.next = head;
     if head == NIL {
       self.tail = idx;
-    } else {
-      self.node_mut(head).prev = idx;
+    } else if let Some(head_node) = self.node_mut(head) {
+      head_node.prev = idx;
     }
     self.head = idx;
   }
@@ -217,22 +216,19 @@ impl CacheInner {
   /// array behind.
   fn remove_slot(&mut self, idx: usize) {
     self.detach(idx);
-    let node = self.node_li[idx]
-      .take()
-      .expect("a live index names a live slot");
+    let Some(node) = self.node_li.get_mut(idx).and_then(Option::take) else {
+      return;
+    };
     let host = node.key.host();
     let qidx = qtype_idx(node.key.qtype());
-    let slot = self
-      .key_map
-      .get_mut(host)
-      .expect("a live entry is indexed by its host");
-    slot[qidx] = NIL;
-    let drop_key = slot.iter().all(|&slot_idx| slot_idx == NIL);
-    if drop_key {
-      self.key_map.remove(host);
+    if let Some(slot) = self.key_map.get_mut(host) {
+      slot[qidx] = NIL;
+      if slot.iter().all(|&slot_idx| slot_idx == NIL) {
+        self.key_map.remove(host);
+      }
     }
     self.vacant_li.push(idx);
-    self.entry_cnt -= 1;
+    self.entry_cnt = self.entry_cnt.saturating_sub(1);
     if self.entry_cnt == 0 {
       // An empty table has no expiry to wait for, so the next sweep returns
       // without walking the vacated slots.
@@ -252,11 +248,12 @@ impl CacheInner {
       return None;
     }
     // The key lookup comes first, so a miss never reads the clock at all.
-    if self.node(idx).expire_ns <= clock.now_ns() {
+    let expire_ns = self.node(idx)?.expire_ns;
+    if expire_ns <= clock.now_ns() {
       self.remove_slot(idx);
       return None;
     }
-    let answer = self.node(idx).answer.clone();
+    let answer = self.node(idx)?.answer.clone();
     if self.head != idx {
       self.detach(idx);
       self.push_front(idx);
@@ -272,9 +269,10 @@ impl CacheInner {
     let qidx = qtype_idx(key.qtype());
     let existing = self.key_map.get(key.host()).map_or(NIL, |slot| slot[qidx]);
     if existing != NIL {
-      let node = self.node_mut(existing);
-      node.answer = answer;
-      node.expire_ns = expire_ns;
+      if let Some(node) = self.node_mut(existing) {
+        node.answer = answer;
+        node.expire_ns = expire_ns;
+      }
       if self.head != existing {
         self.detach(existing);
         self.push_front(existing);

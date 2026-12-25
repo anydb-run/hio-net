@@ -344,19 +344,15 @@ impl<I: Iterator<Item = SocketAddr>> Iterator for DomainCand<I> {
   }
 }
 
-/// Tries each candidate in order, optionally connecting and sending `init`.
-///
-/// One loop serves both connect shapes: `init` present runs the handshake with
-/// a first payload and hands the buffer back on every path, while `None` uses
-/// the plain connect. The first candidate is guaranteed non-empty by
-/// [`candidates`], so the loop always records the real attempt error.
-pub(crate) async fn connect_any<D: TcpDriver, B: IoBuf>(
+/// Tries each candidate in order, connecting and sending `init` as the first
+/// payload while returning `init` on every path.
+pub(crate) async fn connect_any_with<D: TcpDriver, B: IoBuf>(
   core: &NetCore<D>,
   opt: &SockCfg,
   first: SocketAddr,
   rest: impl Iterator<Item = SocketAddr>,
-  mut init: Option<B>,
-) -> (IoResult<(D::Sock, usize)>, Option<B>) {
+  mut init: B,
+) -> BufResult<(D::Sock, usize), B> {
   let mut last = IoError::from(NetError::EmptyAddr);
   for addr in once(first).chain(rest) {
     let sock = match open_stream(core, Domain::from_addr(addr), opt) {
@@ -366,15 +362,9 @@ pub(crate) async fn connect_any<D: TcpDriver, B: IoBuf>(
         continue;
       }
     };
-    let attempt = match init.take() {
-      Some(buf) => {
-        let (res, back) = connect_with_sock(core, sock, addr, buf).await;
-        init = Some(back);
-        res
-      }
-      None => connect_sock(core, sock, addr).await.map(|sock| (sock, 0)),
-    };
-    match attempt {
+    let (res, back) = connect_with_sock(core, sock, addr, init).await;
+    init = back;
+    match res {
       Ok(pair) => return (Ok(pair), init),
       Err(err) => last = err,
     }
@@ -383,9 +373,6 @@ pub(crate) async fn connect_any<D: TcpDriver, B: IoBuf>(
 }
 
 /// Connects to the first reachable candidate without a first payload.
-///
-/// Thin wrapper over [`connect_any`] that drops the unused payload slot, so
-/// callers do not name a payload type.
 ///
 /// # Errors
 ///
@@ -396,8 +383,21 @@ pub(crate) async fn connect_first<D: TcpDriver>(
   first: SocketAddr,
   rest: impl Iterator<Item = SocketAddr>,
 ) -> IoResult<D::Sock> {
-  let (res, _) = connect_any::<D, Vec<u8>>(core, opt, first, rest, None).await;
-  res.map(|(sock, _)| sock)
+  let mut last = IoError::from(NetError::EmptyAddr);
+  for addr in once(first).chain(rest) {
+    let sock = match open_stream(core, Domain::from_addr(addr), opt) {
+      Ok(sock) => sock,
+      Err(err) => {
+        last = err;
+        continue;
+      }
+    };
+    match connect_sock(core, sock, addr).await {
+      Ok(sock) => return Ok(sock),
+      Err(err) => last = err,
+    }
+  }
+  Err(last)
 }
 
 /// Connected TCP stream.
@@ -467,8 +467,7 @@ impl<D: TcpDriver> TcpStream<D> {
       },
       Err(err) => return (Err(err), init),
     };
-    let (res, buf) = connect_any(&core, &SockCfg::new(), first, rest, Some(init)).await;
-    let buf = buf.expect("a with-payload attempt always returns its buffer");
+    let (res, buf) = connect_any_with(&core, &SockCfg::new(), first, rest, init).await;
     match res {
       Ok((sock, sent)) => (Ok((Self::from_raw_sock(core, sock), sent)), buf),
       Err(err) => (Err(err), buf),

@@ -4,7 +4,10 @@
 
 use core::{
   cell::Cell,
+  future::Future,
   net::{IpAddr, Ipv4Addr, SocketAddr},
+  pin::Pin,
+  task::{Context, Poll},
   time::Duration,
 };
 use std::rc::Rc;
@@ -16,11 +19,14 @@ use hio_dns::{
   encode_query,
 };
 use hio_exec::{Executor, spawn_local, timeout, yield_now};
-use hio_mock::MockDriver;
+use hio_mock::{MockDriver, MockSock, MockUnboundSock};
 use hio_net::NetCore;
 use hio_sync::AbortSource;
 use hio_tcp::{TcpListener, TcpStream};
-use hio_trait::DriverCfg;
+use hio_trait::{
+  BufResult, Cap, Domain, DriverCfg, IoBuf, IoBufMut, IoDriver, IoResult, IoVecBuf, IoVecBufMut,
+  NetDriver, Shutdown, SockCfg, SockType, TcpDriver,
+};
 
 type MockExec = Executor<MockDriver, Rc<MockDriver>>;
 
@@ -178,5 +184,319 @@ fn tcp_server_out_of_order_swap_remove_and_clean_stop_drain() {
       .expect("serve_tcp task must join without panic");
     assert!(done.get());
     drop((conn3, idle_conn));
+  });
+}
+
+struct CountingUnbound {
+  inner: MockUnboundSock,
+  conn_id: Option<usize>,
+}
+
+struct CountingSock {
+  inner: MockSock,
+  conn_id: Option<usize>,
+}
+
+struct PollCountingFut<F> {
+  inner: F,
+  cnt: Rc<Cell<usize>>,
+  track: bool,
+}
+
+impl<F: Future> Future for PollCountingFut<F> {
+  type Output = F::Output;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    // SAFETY: `inner` is structurally pinned inside `PollCountingFut`.
+    let this = unsafe { self.get_unchecked_mut() };
+    if this.track {
+      this.cnt.set(this.cnt.get() + 1);
+    }
+    // SAFETY: `inner` stays pinned at the same location for its lifetime.
+    unsafe { Pin::new_unchecked(&mut this.inner) }.poll(cx)
+  }
+}
+
+struct CountingTcpDriver {
+  inner: Rc<MockDriver>,
+  next_conn_id: Cell<usize>,
+  idle_limit: usize,
+  idle_recv_polls: Rc<Cell<usize>>,
+}
+
+impl CountingTcpDriver {
+  fn new(inner: Rc<MockDriver>, idle_limit: usize) -> Rc<Self> {
+    Rc::new(Self {
+      inner,
+      next_conn_id: Cell::new(0),
+      idle_limit,
+      idle_recv_polls: Rc::new(Cell::new(0)),
+    })
+  }
+}
+
+impl IoDriver for CountingTcpDriver {
+  type Wake = <MockDriver as IoDriver>::Wake;
+
+  const CAP: Cap = <MockDriver as IoDriver>::CAP;
+
+  fn cap(&self) -> Cap {
+    self.inner.cap()
+  }
+
+  fn local_wake(&self) -> Self::Wake {
+    self.inner.local_wake()
+  }
+
+  fn flush_submit(&self) -> IoResult<usize> {
+    self.inner.flush_submit()
+  }
+
+  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
+    self.inner.submit_wait(timeout)
+  }
+
+  fn reclaim_idle(&self) {
+    self.inner.reclaim_idle();
+  }
+
+  fn has_dirty_reclaim(&self) -> bool {
+    self.inner.has_dirty_reclaim()
+  }
+}
+
+impl NetDriver for CountingTcpDriver {
+  type UnboundSock = CountingUnbound;
+  type Sock = CountingSock;
+  type BufPool = <MockDriver as NetDriver>::BufPool;
+  type ManagedBuf = <MockDriver as NetDriver>::ManagedBuf;
+
+  fn sock_open(&self, domain: Domain, ty: SockType, cfg: &SockCfg) -> IoResult<Self::UnboundSock> {
+    Ok(CountingUnbound {
+      inner: self.inner.sock_open(domain, ty, cfg)?,
+      conn_id: None,
+    })
+  }
+
+  fn sock_adopt(&self, unbound: Self::UnboundSock) -> IoResult<Self::Sock> {
+    Ok(CountingSock {
+      inner: self.inner.sock_adopt(unbound.inner)?,
+      conn_id: unbound.conn_id,
+    })
+  }
+
+  fn buf_pool_new(&self, buf_cap: u16, buf_len: u32) -> IoResult<Self::BufPool> {
+    self.inner.buf_pool_new(buf_cap, buf_len)
+  }
+
+  fn buf_acquire(&self, pool: &Self::BufPool) -> IoResult<Self::ManagedBuf> {
+    self.inner.buf_acquire(pool)
+  }
+
+  fn sock_close<'a>(&'a self, sock: Self::Sock) -> impl Future<Output = IoResult<()>> + use<'a> {
+    self.inner.sock_close(sock.inner)
+  }
+
+  fn sock_drop(&self, sock: Self::Sock) {
+    self.inner.sock_drop(sock.inner);
+  }
+}
+
+impl TcpDriver for CountingTcpDriver {
+  fn tcp_bind(&self, sock: &Self::Sock, addr: SocketAddr) -> IoResult<()> {
+    self.inner.tcp_bind(&sock.inner, addr)
+  }
+
+  fn tcp_listen(&self, sock: &Self::Sock, backlog: i32) -> IoResult<()> {
+    self.inner.tcp_listen(&sock.inner, backlog)
+  }
+
+  fn tcp_local_addr(&self, sock: &Self::Sock) -> IoResult<SocketAddr> {
+    self.inner.tcp_local_addr(&sock.inner)
+  }
+
+  fn tcp_peer_addr(&self, sock: &Self::Sock) -> IoResult<SocketAddr> {
+    self.inner.tcp_peer_addr(&sock.inner)
+  }
+
+  fn tcp_set_nodelay(&self, sock: &Self::Sock, nodelay: bool) -> IoResult<()> {
+    self.inner.tcp_set_nodelay(&sock.inner, nodelay)
+  }
+
+  async fn tcp_accept_unbound(
+    &self,
+    listener: &Self::Sock,
+  ) -> IoResult<(Self::UnboundSock, SocketAddr)> {
+    let (inner, peer) = self.inner.tcp_accept_unbound(&listener.inner).await?;
+    let id = self.next_conn_id.get();
+    self.next_conn_id.set(id + 1);
+    Ok((
+      CountingUnbound {
+        inner,
+        conn_id: Some(id),
+      },
+      peer,
+    ))
+  }
+
+  fn tcp_connect<'a>(
+    &'a self,
+    sock: &'a Self::Sock,
+    addr: SocketAddr,
+  ) -> impl Future<Output = IoResult<()>> + use<'a> {
+    self.inner.tcp_connect(&sock.inner, addr)
+  }
+
+  fn tcp_connect_with<'a, B: IoBuf>(
+    &'a self,
+    sock: &'a Self::Sock,
+    addr: SocketAddr,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    self.inner.tcp_connect_with(&sock.inner, addr, buf)
+  }
+
+  fn tcp_recv<'a, B: IoBufMut>(
+    &'a self,
+    sock: &'a Self::Sock,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    let track = sock.conn_id.is_some_and(|id| id < self.idle_limit);
+    PollCountingFut {
+      inner: self.inner.tcp_recv(&sock.inner, buf),
+      cnt: Rc::clone(&self.idle_recv_polls),
+      track,
+    }
+  }
+
+  fn tcp_recv_managed<'a>(
+    &'a self,
+    sock: &'a Self::Sock,
+    pool: &'a Self::BufPool,
+  ) -> impl Future<Output = IoResult<Self::ManagedBuf>> + use<'a> {
+    self.inner.tcp_recv_managed(&sock.inner, pool)
+  }
+
+  fn tcp_recv_vec<'a, B: IoVecBufMut>(
+    &'a self,
+    sock: &'a Self::Sock,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    self.inner.tcp_recv_vec(&sock.inner, buf)
+  }
+
+  fn tcp_send<'a, B: IoBuf>(
+    &'a self,
+    sock: &'a Self::Sock,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    self.inner.tcp_send(&sock.inner, buf)
+  }
+
+  fn tcp_send_zc<'a, B: IoBuf>(
+    &'a self,
+    sock: &'a Self::Sock,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    self.inner.tcp_send_zc(&sock.inner, buf)
+  }
+
+  fn tcp_send_vec<'a, B: IoVecBuf>(
+    &'a self,
+    sock: &'a Self::Sock,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    self.inner.tcp_send_vec(&sock.inner, buf)
+  }
+
+  fn tcp_shutdown<'a>(
+    &'a self,
+    sock: &'a Self::Sock,
+    how: Shutdown,
+  ) -> impl Future<Output = IoResult<()>> + use<'a> {
+    self.inner.tcp_shutdown(&sock.inner, how)
+  }
+
+  fn tcp_readable<'a>(
+    &'a self,
+    sock: &'a Self::Sock,
+  ) -> impl Future<Output = IoResult<()>> + use<'a> {
+    self.inner.tcp_readable(&sock.inner)
+  }
+}
+
+#[test]
+fn tcp_server_1000_idle_connections_zero_redundant_polls_during_active_query() {
+  const IDLE_CNT: usize = 1000;
+  let (mock, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&mock));
+  let srv_driver = CountingTcpDriver::new(Rc::clone(&mock), IDLE_CNT);
+  let srv_core = NetCore::new(Rc::clone(&srv_driver));
+  let cli_core = NetCore::new(Rc::clone(&mock));
+
+  exec.block_on(async {
+    let listener = TcpListener::bind(srv_core, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let stop = AbortSource::new();
+    let srv_stop = stop.token();
+    let srv_task = spawn_local(async move {
+      DnsServer::serve_tcp(
+        listener,
+        &MultiHostZone,
+        DnsServerCfg {
+          tcp_idle_timeout: Duration::from_secs(30),
+          max_tcp_conns: IDLE_CNT + 16,
+          ..DnsServerCfg::default()
+        },
+        &srv_stop,
+      )
+      .await
+    });
+
+    // Establish 1000 idle connections and wait until all are accepted and parked.
+    let mut idle_li = Vec::with_capacity(IDLE_CNT);
+    for _ in 0..IDLE_CNT {
+      idle_li.push(
+        TcpStream::connect(cli_core.clone(), addr)
+          .await
+          .expect("connect idle"),
+      );
+    }
+    for _ in 0..16 {
+      yield_now().await;
+    }
+    assert_eq!(srv_driver.next_conn_id.get(), IDLE_CNT);
+
+    // Reset idle-poll counter, then connect a 1001st query client and run two queries.
+    srv_driver.idle_recv_polls.set(0);
+    let mut active = TcpStream::connect(cli_core.clone(), addr)
+      .await
+      .expect("connect active query client");
+    for (qid, host, octet) in [(0x4001, "a.example", 1), (0x4002, "b.example", 2)] {
+      let resp = send_tcp_dns_query(&mut active, qid, host).await;
+      let parsed = decode_reply(&resp, qid, host, AddrQType::A).expect("decode reply");
+      assert_eq!(
+        parsed.addr_li.as_slice(),
+        &[IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet))]
+      );
+    }
+    drop(active);
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    assert_eq!(
+      srv_driver.idle_recv_polls.get(),
+      0,
+      "1000 idle connections must receive zero redundant polls during active query"
+    );
+
+    stop.abort();
+    timeout(Duration::from_secs(1), srv_task)
+      .await
+      .expect("serve_tcp must cancel 1000 idle connections promptly on abort")
+      .expect("serve_tcp task must join without panic")
+      .expect("serve_tcp exits cleanly on abort");
+    drop(idle_li);
   });
 }

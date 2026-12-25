@@ -117,15 +117,10 @@ macro_rules! stream_halves {
       ///
       /// Returns [`ReuniteError`] with both halves intact when they came from
       /// different streams.
-      #[expect(
-        clippy::type_complexity,
-        reason = "the error keeps both halves so a mismatch loses neither side"
-      )]
       pub fn reunite(
         self,
         wr: OwnedWriteHalf<$d>,
-      ) -> Result<$stream<$d>, $crate::ReuniteError<OwnedReadHalf<$d>, OwnedWriteHalf<$d>>>
-      {
+      ) -> $crate::ReuniteResult<$stream<$d>, OwnedReadHalf<$d>, OwnedWriteHalf<$d>> {
         let Self { half: rd $(, $extra)? } = self;
         let OwnedWriteHalf { half: wr } = wr;
         match $crate::OwnedHalf::reunite(rd, wr) {
@@ -370,6 +365,9 @@ macro_rules! write_vec_half_impl {
 /// Message of a reunion between halves of different streams.
 const TXT_REUNITE: &str = "socket halves belong to different streams and cannot be reunited";
 
+/// Pair of shared guard handles returned when a reunion mismatches.
+pub type GuardPair<D> = (Rc<SockDropGuard<D>>, Rc<SockDropGuard<D>>);
+
 /// Owning guard that closes a handle once the last half is dropped.
 pub struct SockDropGuard<D: NetDriver> {
   /// Owned handle; its destructor closes the descriptor with the last share.
@@ -404,11 +402,7 @@ impl<D: NetDriver> SockDropGuard<D> {
   /// halves and report the mismatch: shares of two different guards fail the
   /// pointer check, and an external strong `Rc` clone of either share keeps the
   /// guard alive.
-  #[expect(
-    clippy::type_complexity,
-    reason = "the error keeps both shares so a mismatch loses neither side"
-  )]
-  pub fn reunite_pair(rd: Rc<Self>, wr: Rc<Self>) -> Result<Reunited<D>, (Rc<Self>, Rc<Self>)> {
+  pub fn reunite_pair(rd: Rc<Self>, wr: Rc<Self>) -> Result<Reunited<D>, GuardPair<D>> {
     if !Rc::ptr_eq(&rd, &wr) {
       return Err((rd, wr));
     }
@@ -642,6 +636,9 @@ pub struct Reunited<D: NetDriver> {
   /// Registered handle.
   pub sock: D::Sock,
 }
+
+/// Result of reuniting split read and write halves of the same stream.
+pub type ReuniteResult<S, R, W> = Result<S, ReuniteError<R, W>>;
 
 /// Error returned when two halves of different streams are reunited.
 pub struct ReuniteError<R, W> {

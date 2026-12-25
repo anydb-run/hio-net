@@ -16,7 +16,7 @@ use hio_trait::{BufResult, Domain, IoBuf, SockCfg, TcpDriver};
 use crate::{
   error::TcpError,
   listener::TcpListener,
-  stream::{TcpStream, candidates, connect_any, connect_first, open_stream},
+  stream::{TcpStream, candidates, connect_any_with, connect_first, open_stream},
 };
 
 /// Configures and opens one TCP socket without binding it.
@@ -116,8 +116,7 @@ impl<D: TcpDriver> TcpSock<D> {
       },
       Err(err) => return (Err(err.into()), init),
     };
-    let (res, buf) = connect_any(&self.core, &self.opt, first, rest, Some(init)).await;
-    let buf = buf.expect("a with-payload attempt always returns its buffer");
+    let (res, buf) = connect_any_with(&self.core, &self.opt, first, rest, init).await;
     match res {
       Ok((sock, sent)) => (Ok((TcpStream::from_raw_sock(self.core, sock), sent)), buf),
       Err(err) => (Err(err), buf),

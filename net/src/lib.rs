@@ -15,10 +15,14 @@ mod pool;
 mod serve;
 mod sock;
 mod split;
+mod wake;
 
 pub use addr::{SingleAddrIter, ToSockAddr};
 pub use error::{NetError, Result};
 pub use pool::{DEFAULT_DRIVER_BUF_CAP, DEFAULT_DRIVER_BUF_LEN, NetBufPool, NetBufPoolCfg};
 pub use serve::{Acceptor, DEFAULT_BACKLOG, retry_accept};
 pub use sock::{NetCore, OwnedSock, Unbound};
-pub use split::{BorrowedHalf, OwnedHalf, ReuniteError, Reunited, SockDropGuard};
+pub use split::{
+  BorrowedHalf, GuardPair, OwnedHalf, ReuniteError, ReuniteResult, Reunited, SockDropGuard,
+};
+pub use wake::{LocalWakeSet, WakeSlot};

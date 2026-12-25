@@ -29,9 +29,9 @@ use hio_exec::{JoinHandle, spawn_local, timeout};
 use hio_sync::Notify;
 #[cfg(feature = "tcp")]
 use hio_tcp::TcpStream;
-#[cfg(feature = "tcp")]
-use hio_trait::TcpDriver;
 use hio_trait::{Clock, IoError, IoResult, UdpDriver};
+#[cfg(feature = "tcp")]
+use hio_trait::{ErrorKind, TcpDriver};
 
 #[cfg(feature = "tcp")]
 use crate::conf::CONNECT_DELAY;
@@ -730,6 +730,6 @@ pub async fn connect_happy<D: UdpDriver + TcpDriver + 'static, C: Clock + 'stati
   .await?;
   let (_, sock) = stream
     .into_raw_sock()
-    .unwrap_or_else(|_| unreachable!("a fresh connection holds no buffered read"));
+    .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
   Ok((sock, peer))
 }

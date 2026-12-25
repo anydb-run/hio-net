@@ -8,6 +8,8 @@ use core::{
 };
 use std::{net::IpAddr, rc::Rc};
 
+use hio_trait::{ErrorKind, IoError};
+
 use crate::{
   AddrList,
   error::{DnsError, Result},
@@ -27,8 +29,8 @@ use crate::{
 /// arms compile to a small match that the awaiting caller inlines instead of a
 /// call into a monomorphized drop and poll shim for the whole UDP state machine.
 ///
-/// A caller polls it until the first `Poll::Ready`; polling it again is a
-/// contract violation and panics instead of returning a second answer.
+/// A caller polls it until the first `Poll::Ready`; polling it again yields an
+/// invalid-input I/O error instead of repeating the answer or panicking.
 pub(crate) struct ResolveFuture<'s> {
   /// Inline answer or outstanding miss, replaced by [`ResolveState::Done`] once
   /// the answer was handed out.
@@ -126,7 +128,7 @@ impl Future for ResolveFuture<'_> {
       ResolveState::ReadyRc(addr_li) => Poll::Ready(Ok(unwrap_rc(addr_li))),
       ResolveState::ReadyErr(err) => Poll::Ready(Err(err)),
       ResolveState::Miss(fut) => this.poll_miss(fut, cx),
-      ResolveState::Done => panic!("a resolve future is not polled after it completed"),
+      ResolveState::Done => Poll::Ready(Err(DnsError::Io(IoError::new(ErrorKind::InvalidInput)))),
     }
   }
 }

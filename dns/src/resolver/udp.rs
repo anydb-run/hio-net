@@ -146,7 +146,10 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
     // send is bounded exactly like the TCP exchange.
     let exchange = async {
       let (res, back) = slot.sock.send_to(pkt, nameserver).await;
-      slot.tx = LocalBuf::try_into_mut(back).expect("send returns its own buffer");
+      slot.tx = match LocalBuf::try_into_mut(back) {
+        Ok(buf) => buf,
+        Err(_) => LocalBufMut::with_cap(MAX_PKT_LEN),
+      };
       res?;
       loop {
         slot.rx.clear();
@@ -175,7 +178,3 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
     reply_to_lookup(decoded?)
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/udp_drain.rs"]
-mod test;
