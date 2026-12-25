@@ -9,7 +9,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use dns_wire::{
-  CLASS_IN, EDNS_UDP_MAX, FLAG_RD, HEADER_LEN as WIRE_HEADER_LEN, Header,
+  CLASS_IN, EDNS_UDP_MAX, FLAG_AD, FLAG_RD, HEADER_LEN as WIRE_HEADER_LEN, Header,
   MAX_LABEL_LEN as WIRE_MAX_LABEL_LEN, MAX_NAME_LEN as WIRE_MAX_NAME_LEN,
   MAX_PTR_JUMP as WIRE_MAX_PTR_JUMP, Message, QType, RCode, RData,
 };
@@ -28,6 +28,10 @@ pub(crate) const EDNS_UDP_SIZE: u16 = EDNS_UDP_MAX;
 pub const EDNS_OPT_LEN: usize = 11;
 /// Largest datagram the UDP path carries, matching the advertised EDNS0 size.
 pub const MAX_PKT_LEN: usize = EDNS_UDP_SIZE as usize;
+/// EDNS0 `DO` (DNSSEC OK) bit inside the 32-bit `OPT` flags word (RFC 3225).
+pub const EDNS_FLAG_DO: u32 = 0x0000_8000;
+/// Minimum length of a valid TLSA RDATA payload: 3 header octets + >= 1 data byte.
+const TLSA_MIN_LEN: usize = 4;
 /// Longest single label, in bytes.
 pub(crate) const MAX_LABEL_LEN: usize = WIRE_MAX_LABEL_LEN;
 /// Longest compressed name, in bytes, including every length octet and the root.
@@ -98,6 +102,97 @@ pub struct TxtReply {
   pub txt_li: Vec<String>,
 }
 
+/// Parsed RFC 6698 `TLSA` resource record payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsaRecord {
+  /// Certificate usage (`0..=3`: PKIX-TA, PKIX-EE, DANE-TA, DANE-EE).
+  pub usage: u8,
+  /// Selector (`0` = full certificate DER, `1` = SubjectPublicKeyInfo DER).
+  pub selector: u8,
+  /// Matching type (`0` = exact DER, `1` = SHA-256, `2` = SHA-512).
+  pub matching_type: u8,
+  /// Raw certificate association data bytes.
+  pub cert_data: Vec<u8>,
+}
+
+impl TlsaRecord {
+  /// Parses one raw wire-encoded `TLSA` RDATA slice (`[usage, selector, matching_type, data...]`).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`DnsError::MalformedPkt`] when the payload is shorter than 4 bytes.
+  pub fn parse_wire(rdata: &[u8]) -> Result<Self> {
+    if rdata.len() < TLSA_MIN_LEN {
+      return Err(DnsError::MalformedPkt);
+    }
+    Ok(Self {
+      usage: rdata[0],
+      selector: rdata[1],
+      matching_type: rdata[2],
+      cert_data: rdata[3..].to_vec(),
+    })
+  }
+
+  /// Converts a decoded [`RData`] into [`Self`] when it carries a `TLSA` record.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`DnsError::MalformedPkt`] when `rdata` is not `TLSA` or carries empty association data.
+  pub fn from_rdata(rdata: &RData) -> Result<Self> {
+    match rdata {
+      RData::Tlsa {
+        usage,
+        selector,
+        matching_type,
+        data,
+      } => {
+        if data.is_empty() {
+          return Err(DnsError::MalformedPkt);
+        }
+        Ok(Self {
+          usage: *usage,
+          selector: *selector,
+          matching_type: *matching_type,
+          cert_data: data.clone(),
+        })
+      }
+      RData::Raw { rtype, data } if *rtype == QType::Tlsa.code() => Self::parse_wire(data),
+      _ => Err(DnsError::MalformedPkt),
+    }
+  }
+
+  /// Reports whether `cert_data` matches the expected octet length of `matching_type`.
+  ///
+  /// SHA-256 (`1`) requires 32 octets, SHA-512 (`2`) requires 64 octets, and exact (`0`) or
+  /// extension matching types require non-empty data.
+  #[inline]
+  #[must_use]
+  pub fn is_valid_digest_len(&self) -> bool {
+    match self.matching_type {
+      1 => self.cert_data.len() == 32,
+      2 => self.cert_data.len() == 64,
+      _ => !self.cert_data.is_empty(),
+    }
+  }
+}
+
+/// Parsed `TLSA` records and DNSSEC `AD` status of one reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsaReply {
+  /// Whether the server set the truncation flag (`TC`).
+  pub truncated: bool,
+  /// Whether the validating resolver set the Authenticated Data (`AD`) bit.
+  pub ad: bool,
+  /// Reply code of the header.
+  pub rcode: u8,
+  /// Smallest TTL of the answer records, in seconds.
+  pub min_ttl: u32,
+  /// RFC 2308 negative TTL from the authority SOA, when present.
+  pub neg_ttl: Option<u32>,
+  /// Decoded `TLSA` records in answer order.
+  pub tlsa_li: Vec<TlsaRecord>,
+}
+
 /// Writes one recursive query with an EDNS0 `OPT` record into `buf`.
 ///
 /// `host` is a dotted name; one trailing dot is ignored. Each label is checked
@@ -110,7 +205,7 @@ pub struct TxtReply {
 ///
 /// Returns [`DnsError::InvalidName`] for an empty, oversized or malformed name.
 pub fn encode_query(buf: &mut LocalBufMut, id: u16, host: &str, qtype: AddrQType) -> Result<usize> {
-  encode_query_raw(buf, id, host, qtype.code())
+  encode_query_raw(buf, id, host, qtype.code(), false)
 }
 
 /// Encodes one RFC 1035 `TXT` query packet with EDNS0 `OPT` record into `buf`.
@@ -119,11 +214,31 @@ pub fn encode_query(buf: &mut LocalBufMut, id: u16, host: &str, qtype: AddrQType
 ///
 /// Returns [`DnsError::InvalidName`] for an empty, oversized or malformed name.
 pub fn encode_txt_query(buf: &mut LocalBufMut, id: u16, host: &str) -> Result<usize> {
-  encode_query_raw(buf, id, host, QType::Txt.code())
+  encode_query_raw(buf, id, host, QType::Txt.code(), false)
+}
+
+/// Encodes one recursive DNSSEC-enabled query (`FLAG_AD` + EDNS0 `DO=0x8000`) into `buf`.
+///
+/// # Errors
+///
+/// Returns [`DnsError::InvalidName`] for an empty, oversized or malformed name.
+pub fn encode_dnssec_query(
+  buf: &mut LocalBufMut,
+  id: u16,
+  host: &str,
+  qtype: QType,
+) -> Result<usize> {
+  encode_query_raw(buf, id, host, qtype.code(), true)
 }
 
 /// Encodes one DNS query packet for an explicit numeric `QTYPE` into `buf`.
-fn encode_query_raw(buf: &mut LocalBufMut, id: u16, host: &str, qtype_code: u16) -> Result<usize> {
+fn encode_query_raw(
+  buf: &mut LocalBufMut,
+  id: u16,
+  host: &str,
+  qtype_code: u16,
+  dnssec: bool,
+) -> Result<usize> {
   let name = host.strip_suffix('.').unwrap_or(host);
   // The validated wire form fits the advertised datagram.
   const _: () = assert!(
@@ -134,7 +249,7 @@ fn encode_query_raw(buf: &mut LocalBufMut, id: u16, host: &str, qtype_code: u16)
   let start = buf.len();
   let header = Header {
     id,
-    flags: FLAG_RD,
+    flags: if dnssec { FLAG_RD | FLAG_AD } else { FLAG_RD },
     qdcount: 1,
     ancount: 0,
     nscount: 0,
@@ -160,12 +275,13 @@ fn encode_query_raw(buf: &mut LocalBufMut, id: u16, host: &str, qtype_code: u16)
   buf.put_u8(0);
   buf.put_slice(&qtype_code.to_be_bytes());
   buf.put_slice(&CLASS_IN.to_be_bytes());
-  // Root name, type OPT, the advertised UDP payload size, a zero extended RCODE
-  // and version word, and an empty option list.
+  // Root name, type OPT, advertised UDP payload size, extended RCODE + DO flags, zero option len.
+  let edns_ttl = if dnssec { EDNS_FLAG_DO } else { 0 };
   buf.put_u8(0);
   buf.put_slice(&QType::Opt.code().to_be_bytes());
   buf.put_slice(&EDNS_UDP_SIZE.to_be_bytes());
-  buf.put_slice(&[0u8; EDNS_OPT_LEN - 5]);
+  buf.put_slice(&edns_ttl.to_be_bytes());
+  buf.put_slice(&0u16.to_be_bytes());
   Ok(buf.len() - start)
 }
 
@@ -173,6 +289,8 @@ fn encode_query_raw(buf: &mut LocalBufMut, id: u16, host: &str, qtype_code: u16)
 struct ReplyHead {
   /// Whether the server set the truncation flag.
   truncated: bool,
+  /// Whether the server set the Authenticated Data (`AD`) flag.
+  ad: bool,
   /// Reply code of the header.
   rcode: u8,
   /// Smallest TTL of the answer records.
@@ -181,44 +299,24 @@ struct ReplyHead {
   neg_ttl: Option<u32>,
 }
 
-/// Shared header, question, answer and authority walker backed by `dns_wire`.
-fn parse_header_answer(
-  pkt: &[u8],
-  expected_id: u16,
-  expected_name: &str,
+/// Shared answer/authority record extractor over an already-decoded [`Message`].
+fn extract_msg_answers(
+  msg: &Message,
   qtype_code: u16,
   mut on_record: impl FnMut(&RData) -> Result<()>,
 ) -> Result<ReplyHead> {
-  let header = Header::decode(pkt).map_err(|_| DnsError::MalformedPkt)?;
-  if header.id != expected_id || !header.is_response() {
-    return Err(DnsError::MalformedPkt);
-  }
-  let rcode = header.rcode_raw();
+  let rcode = msg.header.rcode_raw();
   if rcode != RCode::NoError.code() && rcode != RCode::NxDomain.code() {
     return Err(DnsError::ServerFail);
   }
-  if header.is_tc() {
+  if msg.header.is_tc() {
     return Ok(ReplyHead {
       truncated: true,
+      ad: msg.header.is_ad(),
       rcode,
       min_ttl: 0,
       neg_ttl: None,
     });
-  }
-  let msg = Message::decode(pkt).map_err(|_| DnsError::MalformedPkt)?;
-  // A reply carries exactly the question that was asked. Any other count can
-  // only come from a stale or forged datagram, whose answers must never reach
-  // the cache.
-  if msg.question_li.len() != 1 {
-    return Err(DnsError::MalformedPkt);
-  }
-  let question = &msg.question_li[0];
-  let expected_norm = expected_name.strip_suffix('.').unwrap_or(expected_name);
-  if !question.name.eq_ignore_ascii_case(expected_norm)
-    || question.qtype != qtype_code
-    || question.qclass != CLASS_IN
-  {
-    return Err(DnsError::MalformedPkt);
   }
   let mut min_ttl = u32::MAX;
   let mut answer_seen = false;
@@ -245,10 +343,54 @@ fn parse_header_answer(
   }
   Ok(ReplyHead {
     truncated: false,
+    ad: msg.header.is_ad(),
     rcode,
     min_ttl: if answer_seen { min_ttl } else { 0 },
     neg_ttl,
   })
+}
+
+/// Shared header, question, answer and authority walker backed by `dns_wire`.
+fn parse_header_answer(
+  pkt: &[u8],
+  expected_id: u16,
+  expected_name: &str,
+  qtype_code: u16,
+  on_record: impl FnMut(&RData) -> Result<()>,
+) -> Result<ReplyHead> {
+  let header = Header::decode(pkt).map_err(|_| DnsError::MalformedPkt)?;
+  if header.id != expected_id || !header.is_response() {
+    return Err(DnsError::MalformedPkt);
+  }
+  let rcode = header.rcode_raw();
+  if rcode != RCode::NoError.code() && rcode != RCode::NxDomain.code() {
+    return Err(DnsError::ServerFail);
+  }
+  if header.is_tc() {
+    return Ok(ReplyHead {
+      truncated: true,
+      ad: header.is_ad(),
+      rcode,
+      min_ttl: 0,
+      neg_ttl: None,
+    });
+  }
+  let msg = Message::decode(pkt).map_err(|_| DnsError::MalformedPkt)?;
+  // A reply carries exactly the question that was asked. Any other count can
+  // only come from a stale or forged datagram, whose answers must never reach
+  // the cache.
+  if msg.question_li.len() != 1 {
+    return Err(DnsError::MalformedPkt);
+  }
+  let question = &msg.question_li[0];
+  let expected_norm = expected_name.strip_suffix('.').unwrap_or(expected_name);
+  if !question.name.eq_ignore_ascii_case(expected_norm)
+    || question.qtype != qtype_code
+    || question.qclass != CLASS_IN
+  {
+    return Err(DnsError::MalformedPkt);
+  }
+  extract_msg_answers(&msg, qtype_code, on_record)
 }
 
 /// Parses one reply datagram into its address records.
@@ -329,5 +471,56 @@ pub fn decode_txt_li(pkt: &[u8], expected_id: u16, expected_name: &str) -> Resul
     truncated: head.truncated,
     min_ttl: head.min_ttl,
     txt_li,
+  })
+}
+
+/// Decodes RFC 6698 `TLSA` records and DNSSEC `AD` status from a wire reply packet.
+///
+/// # Errors
+///
+/// Returns [`DnsError::MalformedPkt`] for a short, inconsistent, compressed-loop
+/// or invalid-TLSA packet, and [`DnsError::ServerFail`] for reply codes other than
+/// `NOERROR`/`NXDOMAIN`.
+pub fn decode_tlsa_li(pkt: &[u8], expected_id: u16, expected_name: &str) -> Result<TlsaReply> {
+  let mut tlsa_li = Vec::new();
+  let head = parse_header_answer(
+    pkt,
+    expected_id,
+    expected_name,
+    QType::Tlsa.code(),
+    |rdata| {
+      tlsa_li.push(TlsaRecord::from_rdata(rdata)?);
+      Ok(())
+    },
+  )?;
+  Ok(TlsaReply {
+    truncated: head.truncated,
+    ad: head.ad,
+    rcode: head.rcode,
+    min_ttl: head.min_ttl,
+    neg_ttl: head.neg_ttl,
+    tlsa_li,
+  })
+}
+
+/// Extracts `TLSA` records and DNSSEC `AD` status from an already-decoded [`Message`].
+///
+/// # Errors
+///
+/// Returns [`DnsError::ServerFail`] for reply codes other than `NOERROR`/`NXDOMAIN`
+/// and [`DnsError::MalformedPkt`] if any matching `TLSA` record has malformed RDATA.
+pub fn tlsa_reply_from_msg(msg: &Message) -> Result<TlsaReply> {
+  let mut tlsa_li = Vec::new();
+  let head = extract_msg_answers(msg, QType::Tlsa.code(), |rdata| {
+    tlsa_li.push(TlsaRecord::from_rdata(rdata)?);
+    Ok(())
+  })?;
+  Ok(TlsaReply {
+    truncated: head.truncated,
+    ad: head.ad,
+    rcode: head.rcode,
+    min_ttl: head.min_ttl,
+    neg_ttl: head.neg_ttl,
+    tlsa_li,
   })
 }

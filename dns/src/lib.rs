@@ -36,15 +36,16 @@ mod server;
 pub use cache::{DnsCache, QueryKey};
 pub use client::{ClientQuery, DEFAULT_CLIENT_CACHE_ENTRY, DnsClient, QueryMode};
 pub use codec::{
-  AddrQType, DnsReply, EDNS_OPT_LEN, MAX_PKT_LEN, MAX_PTR_JUMP, RCODE_NXDOMAIN, TxtReply,
-  decode_reply, decode_txt_li, encode_query, encode_txt_query,
+  AddrQType, DnsReply, EDNS_FLAG_DO, EDNS_OPT_LEN, MAX_PKT_LEN, MAX_PTR_JUMP, RCODE_NXDOMAIN,
+  TlsaRecord, TlsaReply, TxtReply, decode_reply, decode_tlsa_li, decode_txt_li,
+  encode_dnssec_query, encode_query, encode_txt_query, tlsa_reply_from_msg,
 };
 pub use conf::{
   AAAA_HEAD_START, CONNECT_DELAY, DEFAULT_ATTEMPT_CNT, DEFAULT_CACHE_ENTRY, DEFAULT_TIMEOUT,
   DnsCfg, FALLBACK_NAMESERVER, HostName, HostSlot, load_system_cfg, parse_host_file,
   parse_resolv_conf,
 };
-pub use dns_wire;
+pub use dns_wire::{self, FLAG_AD};
 pub use error::{DnsError, Result};
 #[cfg(feature = "tcp")]
 pub use eyeball::{connect_happy, connect_happy_with, race_resolve_auto};

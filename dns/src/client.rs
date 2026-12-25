@@ -20,8 +20,8 @@ use std::{
 };
 
 use dns_wire::{
-  CLASS_IN, EDNS_UDP_MAX, FLAG_RD, HEADER_LEN, Header, Message, QType, Question, RCode, RData,
-  ResourceRecord, normalize_name,
+  CLASS_IN, EDNS_UDP_MAX, FLAG_AD, FLAG_RD, HEADER_LEN, Header, Message, QType, Question, RCode,
+  RData, ResourceRecord, normalize_name,
 };
 #[cfg(feature = "tcp")]
 use dns_wire::{decode_tcp_frame_len, encode_tcp_frame};
@@ -39,7 +39,10 @@ use hio_trait::{NS_PER_SEC, UdpDriver};
 use hio_udp::UdpSock;
 use ihash::{HashMap, HashMapExt};
 
-use crate::error::{DnsError, Result};
+use crate::{
+  codec::{EDNS_FLAG_DO, TlsaReply, tlsa_reply_from_msg},
+  error::{DnsError, Result},
+};
 
 /// Default number of cached responses kept by [`DnsClient`].
 pub const DEFAULT_CLIENT_CACHE_ENTRY: usize = 256;
@@ -70,10 +73,12 @@ pub struct ClientQuery {
   pub qtype: QType,
   /// Cache policy for this lookup.
   pub mode: QueryMode,
+  /// Whether to request DNSSEC validation (`FLAG_AD` and EDNS0 `DO`).
+  pub dnssec: bool,
 }
 
 impl ClientQuery {
-  /// Builds a new direct query descriptor.
+  /// Builds a new direct query descriptor with DNSSEC validation disabled.
   #[inline]
   pub fn new(server: SocketAddr, name: impl Into<String>, qtype: QType, mode: QueryMode) -> Self {
     Self {
@@ -81,16 +86,26 @@ impl ClientQuery {
       name: name.into(),
       qtype,
       mode,
+      dnssec: false,
     }
+  }
+
+  /// Sets whether the query sets `FLAG_AD` and the EDNS0 `DO` (`0x8000`) bit.
+  #[inline]
+  #[must_use]
+  pub const fn with_dnssec(mut self, dnssec: bool) -> Self {
+    self.dnssec = dnssec;
+    self
   }
 }
 
-/// Cache key scoped to one target server, normalized name and record type.
+/// Cache key scoped to one target server, normalized name, record type, and DNSSEC mode.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientCacheKey {
   server: SocketAddr,
   name: String,
   qtype: u16,
+  dnssec: bool,
 }
 
 /// Cached DNS message paired with its monotonic expiry timestamp.
@@ -191,11 +206,13 @@ fn reply_ttl_sec(msg: &Message) -> u32 {
 }
 
 /// Builds a wire-encoded recursive query with EDNS0 `OPT` advertising [`EDNS_UDP_MAX`].
-fn build_query_wire(id: u16, norm_name: &str, qtype: QType) -> Result<Vec<u8>> {
+fn build_query_wire(id: u16, norm_name: &str, qtype: QType, dnssec: bool) -> Result<Vec<u8>> {
+  let flags = if dnssec { FLAG_RD | FLAG_AD } else { FLAG_RD };
+  let ext_rcode_flags = if dnssec { EDNS_FLAG_DO } else { 0 };
   let msg = Message {
     header: Header {
       id,
-      flags: FLAG_RD,
+      flags,
       qdcount: 1,
       ancount: 0,
       nscount: 0,
@@ -208,7 +225,11 @@ fn build_query_wire(id: u16, norm_name: &str, qtype: QType) -> Result<Vec<u8>> {
     }],
     answer_li: Vec::new(),
     authority_li: Vec::new(),
-    additional_li: vec![ResourceRecord::opt(EDNS_UDP_MAX, 0, Vec::new())],
+    additional_li: vec![ResourceRecord::opt(
+      EDNS_UDP_MAX,
+      ext_rcode_flags,
+      Vec::new(),
+    )],
   };
   msg.encode().map_err(|_| DnsError::InvalidName)
 }
@@ -270,8 +291,26 @@ impl<D: UdpDriver> DnsClient<D> {
   #[cfg(not(feature = "tcp"))]
   pub async fn query(&self, req: &ClientQuery) -> Result<Message> {
     self
-      .query_at(req.server, &req.name, req.qtype, req.mode)
+      .query_udp_with(req.server, &req.name, req.qtype, req.mode, req.dnssec)
       .await
+  }
+
+  /// Queries `server` for `TLSA` records with `FLAG_AD` and EDNS0 `DO` enabled.
+  ///
+  /// # Errors
+  ///
+  /// Propagates the errors of [`Self::query`] and returns [`DnsError::ServerFail`]
+  /// or [`DnsError::MalformedPkt`] if the reply status or `TLSA` RDATA is invalid.
+  #[cfg(not(feature = "tcp"))]
+  pub async fn query_tlsa_at(
+    &self,
+    server: SocketAddr,
+    name: &str,
+    mode: QueryMode,
+  ) -> Result<TlsaReply> {
+    let req = ClientQuery::new(server, name, QType::Tlsa, mode).with_dnssec(true);
+    let msg = self.query(&req).await?;
+    tlsa_reply_from_msg(&msg)
   }
 
   /// Queries `server` over UDP only without TCP retry.
@@ -289,11 +328,24 @@ impl<D: UdpDriver> DnsClient<D> {
     qtype: QType,
     mode: QueryMode,
   ) -> Result<Message> {
+    self.query_udp_with(server, name, qtype, mode, false).await
+  }
+
+  /// Executes a UDP-only query with an explicit DNSSEC request policy.
+  async fn query_udp_with(
+    &self,
+    server: SocketAddr,
+    name: &str,
+    qtype: QType,
+    mode: QueryMode,
+    dnssec: bool,
+  ) -> Result<Message> {
     let norm_name = normalize_name(name).map_err(|_| DnsError::InvalidName)?;
     let key = ClientCacheKey {
       server,
       name: norm_name.clone(),
       qtype: qtype.code(),
+      dnssec,
     };
     if mode == QueryMode::Cached
       && let Some(now_ns) = clock_now_ns()
@@ -301,7 +353,9 @@ impl<D: UdpDriver> DnsClient<D> {
     {
       return Ok(cached);
     }
-    let msg = self.query_udp_once(server, &norm_name, qtype).await?;
+    let msg = self
+      .query_udp_once(server, &norm_name, qtype, dnssec)
+      .await?;
     if msg.header.is_tc() {
       return Err(DnsError::Truncated);
     }
@@ -348,9 +402,10 @@ impl<D: UdpDriver> DnsClient<D> {
     server: SocketAddr,
     norm_name: &str,
     qtype: QType,
+    dnssec: bool,
   ) -> Result<Message> {
     let id = self.next_id();
-    let wire = build_query_wire(id, norm_name, qtype)?;
+    let wire = build_query_wire(id, norm_name, qtype, dnssec)?;
     let wildcard = match server {
       SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
       SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -409,8 +464,26 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
   /// Propagates the errors of [`Self::query_at`].
   pub async fn query(&self, req: &ClientQuery) -> Result<Message> {
     self
-      .query_at(req.server, &req.name, req.qtype, req.mode)
+      .query_with(req.server, &req.name, req.qtype, req.mode, req.dnssec)
       .await
+  }
+
+  /// Queries `server` for `TLSA` records with `FLAG_AD` and EDNS0 `DO` enabled,
+  /// upgrading to TCP automatically on truncation.
+  ///
+  /// # Errors
+  ///
+  /// Propagates the errors of [`Self::query`] and returns [`DnsError::ServerFail`]
+  /// or [`DnsError::MalformedPkt`] if the reply status or `TLSA` RDATA is invalid.
+  pub async fn query_tlsa_at(
+    &self,
+    server: SocketAddr,
+    name: &str,
+    mode: QueryMode,
+  ) -> Result<TlsaReply> {
+    let req = ClientQuery::new(server, name, QType::Tlsa, mode).with_dnssec(true);
+    let msg = self.query(&req).await?;
+    tlsa_reply_from_msg(&msg)
   }
 
   /// Queries `server` for `(name, qtype)`, preferring UDP EDNS0 1232 bytes and
@@ -429,11 +502,24 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
     qtype: QType,
     mode: QueryMode,
   ) -> Result<Message> {
+    self.query_with(server, name, qtype, mode, false).await
+  }
+
+  /// Executes a UDP-with-TCP-fallback query with an explicit DNSSEC request policy.
+  async fn query_with(
+    &self,
+    server: SocketAddr,
+    name: &str,
+    qtype: QType,
+    mode: QueryMode,
+    dnssec: bool,
+  ) -> Result<Message> {
     let norm_name = normalize_name(name).map_err(|_| DnsError::InvalidName)?;
     let key = ClientCacheKey {
       server,
       name: norm_name.clone(),
       qtype: qtype.code(),
+      dnssec,
     };
     if mode == QueryMode::Cached
       && let Some(now_ns) = clock_now_ns()
@@ -441,9 +527,13 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
     {
       return Ok(cached);
     }
-    let udp_msg = self.query_udp_once(server, &norm_name, qtype).await?;
+    let udp_msg = self
+      .query_udp_once(server, &norm_name, qtype, dnssec)
+      .await?;
     let msg = if udp_msg.header.is_tc() {
-      self.query_tcp_once(server, &norm_name, qtype).await?
+      self
+        .query_tcp_once(server, &norm_name, qtype, dnssec)
+        .await?
     } else {
       udp_msg
     };
@@ -469,6 +559,7 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
       server,
       name: norm_name.clone(),
       qtype: qtype.code(),
+      dnssec: false,
     };
     if mode == QueryMode::Cached
       && let Some(now_ns) = clock_now_ns()
@@ -476,7 +567,9 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
     {
       return Ok(cached);
     }
-    let msg = self.query_tcp_once(server, &norm_name, qtype).await?;
+    let msg = self
+      .query_tcp_once(server, &norm_name, qtype, false)
+      .await?;
     self.maybe_store(&key, &msg, mode);
     Ok(msg)
   }
@@ -487,9 +580,10 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
     server: SocketAddr,
     norm_name: &str,
     qtype: QType,
+    dnssec: bool,
   ) -> Result<Message> {
     let id = self.next_id();
-    let wire = build_query_wire(id, norm_name, qtype)?;
+    let wire = build_query_wire(id, norm_name, qtype, dnssec)?;
     let framed = encode_tcp_frame(&wire).map_err(|_| DnsError::InvalidName)?;
     let mut tx = LocalBufMut::with_cap(framed.len());
     tx.put_slice(&framed);
