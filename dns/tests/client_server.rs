@@ -4,6 +4,7 @@
 
 use core::{cell::Cell, time::Duration};
 use std::{
+  alloc::{GlobalAlloc, Layout, System},
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   rc::Rc,
 };
@@ -16,6 +17,7 @@ use hio_buf::LocalBufMut;
 use hio_buf::{LocalBuf, ReadRentExt, WriteRentExt};
 use hio_dns::{
   DnsClient, DnsError, DnsQuery, DnsServer, DnsServerCfg, DnsZoneReply, DnsZoneSpi, QueryMode,
+  RrlTable,
 };
 use hio_exec::{Executor, sleep, spawn_local, yield_now};
 #[cfg(feature = "tcp")]
@@ -25,8 +27,35 @@ use hio_net::NetCore;
 use hio_sync::AbortSource;
 #[cfg(feature = "tcp")]
 use hio_tcp::{TcpListener, TcpStream};
-use hio_trait::DriverCfg;
+#[cfg(feature = "tcp")]
+use hio_trait::ErrorKind;
+use hio_trait::{DriverCfg, NS_PER_SEC};
 use hio_udp::UdpSock;
+
+/// Thread-local allocation counter proving hot-path operations allocate zero heap memory.
+struct CountingAlloc;
+
+thread_local! {
+  static ALLOC_CNT: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: forwards every allocation directly to the system allocator after updating the
+// calling thread's counter via `try_with` so thread teardown remains panic-free.
+unsafe impl GlobalAlloc for CountingAlloc {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    let _ = ALLOC_CNT.try_with(|c| c.set(c.get() + 1));
+    // SAFETY: caller upholds `GlobalAlloc::alloc` layout invariants.
+    unsafe { System.alloc(layout) }
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    // SAFETY: caller upholds `GlobalAlloc::dealloc` pointer and layout invariants.
+    unsafe { System.dealloc(ptr, layout) };
+  }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 /// Deterministic executor type over `MockDriver`.
 type MockExec = Executor<MockDriver, Rc<MockDriver>>;
@@ -666,4 +695,118 @@ fn tcp_server_enforces_max_tcp_conns_and_resumes_after_release() {
     abort.abort();
     srv_task.await.expect("join serve_tcp");
   });
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn tcp_server_survives_transient_accept_errors_and_serves_subsequent_queries() {
+  let (driver, exec, core) = setup();
+  let lookup_cnt = Rc::new(Cell::new(0));
+  let any_called = Rc::new(Cell::new(false));
+  let version = Rc::new(Cell::new(0));
+  exec.block_on(async {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 53056));
+    let tcp_listener = TcpListener::bind(core.clone(), addr).expect("bind tcp");
+    let abort = AbortSource::new();
+    let zone = TestZone {
+      lookup_cnt: Rc::clone(&lookup_cnt),
+      any_called,
+      version,
+    };
+    let token = abort.token();
+    let srv_task = spawn_local(async move {
+      DnsServer::<MockDriver, TestZone>::serve_tcp(
+        tcp_listener,
+        &zone,
+        DnsServerCfg::default(),
+        &token,
+      )
+      .await
+    });
+
+    // Inject transient accept failures covering immediate retry and OOM backoff.
+    driver.inject_accept_err(ErrorKind::ConnectionAborted);
+    driver.inject_accept_err(ErrorKind::Interrupted);
+    driver.inject_accept_err(ErrorKind::OutOfMemory);
+    sleep(Duration::from_millis(25)).await;
+
+    let mut conn = TcpStream::connect(core.clone(), addr)
+      .await
+      .expect("connect after transient accept errors");
+    let reply = timeout(
+      Duration::from_millis(200),
+      tcp_query_once(&mut conn, 0x5101, "all.example", QType::A),
+    )
+    .await
+    .expect("serve_tcp must continue serving after transient accept failures");
+    assert_eq!(reply.header.id, 0x5101);
+    assert_eq!(reply.answer_li[0].rdata, RData::A([192, 0, 2, 10]));
+
+    abort.abort();
+    srv_task
+      .await
+      .expect("join serve_tcp")
+      .expect("serve_tcp exits cleanly on abort");
+  });
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn tcp_server_propagates_fatal_accept_error() {
+  let (driver, exec, core) = setup();
+  let lookup_cnt = Rc::new(Cell::new(0));
+  let any_called = Rc::new(Cell::new(false));
+  let version = Rc::new(Cell::new(0));
+  exec.block_on(async {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 53057));
+    let tcp_listener = TcpListener::bind(core.clone(), addr).expect("bind tcp");
+    let abort = AbortSource::new();
+    let zone = TestZone {
+      lookup_cnt,
+      any_called,
+      version,
+    };
+    let token = abort.token();
+    driver.inject_accept_err(ErrorKind::InvalidInput);
+    let err = DnsServer::<MockDriver, TestZone>::serve_tcp(
+      tcp_listener,
+      &zone,
+      DnsServerCfg::default(),
+      &token,
+    )
+    .await
+    .expect_err("fatal accept error must terminate serve_tcp");
+    assert!(
+      matches!(err, DnsError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidInput),
+      "unexpected error: {err:?}"
+    );
+  });
+}
+
+#[test]
+fn rrl_allow_zero_heap_alloc_across_domain_lengths_and_prefix_isolation() {
+  let mut table = RrlTable::with_slot_cnt(2, 1024);
+  let max_name = "a".repeat(255);
+  let v4_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+  let v4_a_sibling = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+  let v4_b = IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1));
+  let v6_a = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x100, 0, 0, 0, 1));
+  let v6_a_sibling = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x1ff, 0, 0, 0, 2));
+
+  let before = ALLOC_CNT.with(Cell::get);
+  assert!(table.allow(v4_a, &max_name, QType::Txt.code(), 0, 100));
+  assert!(table.allow(v4_a_sibling, &max_name, QType::Txt.code(), 0, 200));
+  assert!(!table.allow(v4_a, &max_name, QType::Txt.code(), 0, 300));
+  assert!(table.allow(v4_b, &max_name, QType::Txt.code(), 0, 400));
+  assert!(table.allow(v4_a, "", QType::Ns.code(), 3, 500));
+  assert!(table.allow(v6_a, "sub.example", QType::Aaaa.code(), 0, 600));
+  assert!(table.allow(v6_a_sibling, "sub.example", QType::Aaaa.code(), 0, 700));
+  assert!(!table.allow(v6_a, "sub.example", QType::Aaaa.code(), 0, 800));
+  assert!(table.allow(v4_a, &max_name, QType::Txt.code(), 0, NS_PER_SEC + 100));
+  let after = ALLOC_CNT.with(Cell::get);
+
+  assert_eq!(
+    before, after,
+    "RrlTable::allow must not perform heap allocations on any domain length"
+  );
 }

@@ -8,7 +8,9 @@
 //! answers set `TC=1`. When the `tcp` feature is enabled, [`DnsServer::serve_tcp`]
 //! accepts length-prefixed pipelined queries on the same core.
 
-use core::{fmt::Display, future::Future, marker::PhantomData, result::Result as CoreResult};
+use core::{
+  fmt::Display, future::Future, hash::Hasher, marker::PhantomData, result::Result as CoreResult,
+};
 #[cfg(feature = "tcp")]
 use core::{
   future::poll_fn,
@@ -20,7 +22,7 @@ use std::net::TcpListener as StdTcpListener;
 use std::{
   mem,
   net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 #[cfg(feature = "tcp")]
@@ -36,14 +38,16 @@ use hio_buf::{LocalBuf, LocalBufMut};
 use hio_exec::timeout;
 use hio_exec::{Either, select, try_now_ns};
 use hio_net::NetCore;
+#[cfg(feature = "tcp")]
+use hio_net::retry_accept;
 use hio_sync::AbortToken;
 #[cfg(feature = "tcp")]
 use hio_tcp::{TcpListener, TcpStream};
 #[cfg(feature = "tcp")]
-use hio_trait::{ErrorKind, IoResult, TcpDriver};
-use hio_trait::{NS_PER_SEC, NetStdDriver, UdpDriver};
+use hio_trait::TcpDriver;
+use hio_trait::{ErrorKind, IoError, NS_PER_SEC, NetStdDriver, UdpDriver};
 use hio_udp::UdpSock;
-use ihash::hash64;
+use ihash::IHasher;
 
 use crate::error::{DnsError, Result};
 
@@ -237,25 +241,24 @@ impl RrlTable {
   }
 }
 
-/// Computes the 64-bit RRL bucket key over the client IP prefix (`/24` or `/56`) and query tuple.
+/// Computes the 64-bit RRL bucket key over the client IP prefix (`/24` or `/56`) and query tuple
+/// without heap allocation.
 fn rrl_bucket_key(client: IpAddr, name_norm: &str, qtype: u16, rcode: u8) -> u64 {
-  let mut buf = Vec::with_capacity(12 + name_norm.len());
+  let mut hasher = IHasher::new();
   match client {
     IpAddr::V4(v4) => {
-      let oct = v4.octets();
-      buf.push(4);
-      buf.extend_from_slice(&oct[..3]);
+      hasher.write_u8(4);
+      hasher.write(&v4.octets()[..3]);
     }
     IpAddr::V6(v6) => {
-      let oct = v6.octets();
-      buf.push(6);
-      buf.extend_from_slice(&oct[..7]);
+      hasher.write_u8(6);
+      hasher.write(&v6.octets()[..7]);
     }
   }
-  buf.extend_from_slice(&qtype.to_be_bytes());
-  buf.push(rcode);
-  buf.extend_from_slice(name_norm.as_bytes());
-  hash64(&buf)
+  hasher.write_u16(qtype);
+  hasher.write_u8(rcode);
+  hasher.write(name_norm.as_bytes());
+  hasher.finish()
 }
 
 /// Extracts the client-advertised EDNS0 UDP payload size, if an `OPT` record is present.
@@ -410,6 +413,23 @@ async fn build_response<Z: DnsZoneSpi>(
   Some((resp, name_norm, qtype_raw, udp_limit))
 }
 
+/// Returns whether a UDP `send_to` failure is peer- or path-induced rather than a fatal local socket error.
+const fn is_transient_udp_send_err(err: &IoError) -> bool {
+  matches!(
+    err.kind(),
+    ErrorKind::ConnectionReset
+      | ErrorKind::ConnectionRefused
+      | ErrorKind::ConnectionAborted
+      | ErrorKind::BrokenPipe
+      | ErrorKind::HostUnreachable
+      | ErrorKind::NetworkUnreachable
+      | ErrorKind::MessageTooLong
+      | ErrorKind::TimedOut
+      | ErrorKind::WouldBlock
+      | ErrorKind::Interrupted
+  )
+}
+
 /// Authoritative DNS server loops running on a single core.
 pub struct DnsServer<D, Z>(PhantomData<(*const D, *const Z)>);
 
@@ -447,6 +467,7 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
     let mut rx = LocalBufMut::with_cap(rx_cap);
     let mut tx = LocalBufMut::with_cap(rx_cap);
     let mut rrl = RrlTable::new(cfg.rrl_per_sec);
+    let mut fallback_origin: Option<Instant> = None;
     loop {
       if stop.is_aborted() {
         return Ok(());
@@ -466,7 +487,13 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
         continue;
       };
       if cfg.rrl_per_sec > 0 {
-        let now_ns = try_now_ns().unwrap_or(0);
+        let now_ns = match try_now_ns() {
+          Ok(ns) => ns,
+          Err(_) => {
+            let origin = *fallback_origin.get_or_insert_with(Instant::now);
+            u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+          }
+        };
         if !rrl.allow(
           client.ip(),
           &name_norm,
@@ -483,22 +510,52 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
       tx.clear();
       tx.put_slice(&wire);
       let pkt = mem::take(&mut tx).freeze();
-      let (_send_res, back) = sock.send_to(pkt, client).await;
+      let (send_res, back) = sock.send_to(pkt, client).await;
       tx = match LocalBuf::try_into_mut(back) {
         Ok(buf) => buf,
         Err(_) => LocalBufMut::with_cap(rx_cap),
       };
+      if let Err(err) = send_res
+        && !is_transient_udp_send_err(&err)
+      {
+        return Err(DnsError::from(err));
+      }
     }
   }
 }
 
 /// Type-erased per-connection DNS-over-TCP future driven concurrently by `serve_tcp`.
+///
+/// Retaining borrowed `&Z` and `&AbortToken` in `serve_tcp` prevents `spawn_local`;
+/// a follow-up signature alignment (`Rc<Z>` + owned `AbortToken`) can switch to `Semaphore` + `spawn_local`.
 #[cfg(feature = "tcp")]
-type TcpConnFut<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+type TcpConnFut<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-/// Type-erased listener accept future used inside `serve_tcp`.
+/// Returns whether a per-connection DNS-over-TCP error represents normal peer
+/// teardown or malformed client input rather than a fatal local socket fault.
 #[cfg(feature = "tcp")]
-type TcpAcceptFut<'a, D> = Pin<Box<dyn Future<Output = IoResult<(TcpStream<D>, SocketAddr)>> + 'a>>;
+fn is_expected_tcp_conn_err(err: &DnsError) -> bool {
+  match err {
+    DnsError::MalformedPkt => true,
+    DnsError::Io(io_err) => matches!(
+      io_err.kind(),
+      ErrorKind::UnexpectedEof
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe
+        | ErrorKind::TimedOut
+        | ErrorKind::WouldBlock
+        | ErrorKind::Interrupted
+    ),
+    _ => false,
+  }
+}
+
+/// Returns a `None` slot typed to match the future returned by `retry_accept`.
+#[cfg(feature = "tcp")]
+const fn typed_none<A, F>(_: fn(A) -> F) -> Option<F> {
+  None
+}
 
 #[cfg(feature = "tcp")]
 impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
@@ -518,11 +575,13 @@ impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
   /// Serves length-prefixed DNS-over-TCP queries on `listener` until `stop` fires.
   ///
   /// Each accepted connection may pipeline multiple length-prefixed requests
-  /// until EOF, `stop`, or `cfg.tcp_idle_timeout`.
+  /// until EOF, `stop`, or `cfg.tcp_idle_timeout`. Transient accept errors
+  /// delegate to [`hio_net::retry_accept`] so client RSTs or fd exhaustion do not
+  /// terminate the listener.
   ///
   /// # Errors
   ///
-  /// Propagates fatal accept errors as [`DnsError::Io`].
+  /// Propagates fatal accept or local socket errors as [`DnsError::Io`].
   pub async fn serve_tcp(
     listener: TcpListener<D>,
     zone: &Z,
@@ -531,8 +590,9 @@ impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
   ) -> Result<()> {
     let max_conns = cfg.max_tcp_conns.max(1);
     let mut conn_li: Vec<TcpConnFut<'_>> = Vec::new();
-    let mut accept_fut: Option<TcpAcceptFut<'_, D>> = None;
     let mut stop_fut = pin!(stop.aborted());
+    let mut accept_slot = pin!(None);
+    let mut retry_slot = pin!(typed_none(retry_accept));
     let mut stopped = stop.is_aborted();
     if stopped {
       return Ok(());
@@ -541,34 +601,65 @@ impl<D: TcpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
     poll_fn(|cx| {
       if !stopped && (stop.is_aborted() || stop_fut.as_mut().poll(cx).is_ready()) {
         stopped = true;
-        accept_fut = None;
+        accept_slot.set(None);
+        retry_slot.set(None);
       }
 
       let mut idx = 0;
       while idx < conn_li.len() {
-        if conn_li[idx].as_mut().poll(cx).is_ready() {
-          drop(conn_li.swap_remove(idx));
-        } else {
-          idx += 1;
+        match conn_li[idx].as_mut().poll(cx) {
+          Poll::Ready(Ok(())) => {
+            drop(conn_li.swap_remove(idx));
+          }
+          Poll::Ready(Err(err)) => {
+            drop(conn_li.swap_remove(idx));
+            if !is_expected_tcp_conn_err(&err) {
+              accept_slot.set(None);
+              retry_slot.set(None);
+              return Poll::Ready(Err(err));
+            }
+          }
+          Poll::Pending => {
+            idx += 1;
+          }
         }
       }
 
       if !stopped {
         while conn_li.len() < max_conns {
-          let fut = accept_fut.get_or_insert_with(|| Box::pin(listener.accept()));
-          match fut.as_mut().poll(cx) {
+          if let Some(retry_fut) = retry_slot.as_mut().as_pin_mut() {
+            match retry_fut.poll(cx) {
+              Poll::Ready(Ok(())) => retry_slot.set(None),
+              Poll::Ready(Err(fatal)) => {
+                retry_slot.set(None);
+                return Poll::Ready(Err(DnsError::from(fatal)));
+              }
+              Poll::Pending => break,
+            }
+          }
+          if accept_slot.as_ref().get_ref().is_none() {
+            accept_slot.set(Some(listener.accept()));
+          }
+          let Some(accept_fut) = accept_slot.as_mut().as_pin_mut() else {
+            break;
+          };
+          match accept_fut.poll(cx) {
             Poll::Ready(Ok((stream, client))) => {
-              accept_fut = None;
-              let mut conn = Box::pin(async move {
-                let _ = serve_tcp_conn(stream, client, zone, cfg, stop).await;
-              });
-              if conn.as_mut().poll(cx).is_pending() {
-                conn_li.push(conn);
+              accept_slot.set(None);
+              let mut conn = Box::pin(serve_tcp_conn(stream, client, zone, cfg, stop));
+              match conn.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) => {
+                  if !is_expected_tcp_conn_err(&err) {
+                    return Poll::Ready(Err(err));
+                  }
+                }
+                Poll::Pending => conn_li.push(conn),
               }
             }
             Poll::Ready(Err(err)) => {
-              accept_fut = None;
-              return Poll::Ready(Err(DnsError::from(err)));
+              accept_slot.set(None);
+              retry_slot.set(Some(retry_accept(err)));
             }
             Poll::Pending => break,
           }
