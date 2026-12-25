@@ -536,6 +536,7 @@ dependencies = [
 name = "s3fifo"
 version = "0.1.1"
 dependencies = [
+ "hashbrown",
  "ihash",
 ]
 

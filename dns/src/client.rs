@@ -40,7 +40,7 @@ use hio_udp::UdpSock;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  codec::{EDNS_FLAG_DO, TlsaReply, tlsa_reply_from_msg},
+  codec::{EDNS_FLAG_DO, TlsaReply, full_rcode, tlsa_reply_from_msg},
   error::{DnsError, Result},
 };
 
@@ -176,8 +176,12 @@ fn clock_now_ns() -> Option<u64> {
 
 /// Extracts the cacheable TTL from a validated reply message.
 fn reply_ttl_sec(msg: &Message) -> u32 {
-  let rcode = msg.header.rcode();
-  if !matches!(rcode, Some(RCode::NoError | RCode::NxDomain)) || msg.header.is_tc() {
+  let Ok(rcode) = full_rcode(msg) else {
+    return 0;
+  };
+  if (rcode != u16::from(RCode::NoError.code()) && rcode != u16::from(RCode::NxDomain.code()))
+    || msg.header.is_tc()
+  {
     return 0;
   }
   let mut min_ttl = u32::MAX;
@@ -249,6 +253,7 @@ fn validate_reply(msg: &Message, expected_id: u16, norm_name: &str, qtype: QType
   {
     return Err(DnsError::MalformedPkt);
   }
+  let _ = full_rcode(msg)?;
   Ok(())
 }
 

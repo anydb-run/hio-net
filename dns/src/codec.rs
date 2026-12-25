@@ -299,16 +299,42 @@ struct ReplyHead {
   neg_ttl: Option<u32>,
 }
 
+/// Combines the 4-bit header RCODE with the upper 8-bit extended RCODE from the
+/// EDNS0 `OPT` record in the additional section (RFC 6891 section 6.1.3).
+///
+/// # Errors
+///
+/// Returns [`DnsError::MalformedPkt`] if the additional section carries more than
+/// one `OPT` record.
+pub(crate) fn full_rcode(msg: &Message) -> Result<u16> {
+  let mut ext_rcode = 0u16;
+  let mut opt_seen = false;
+  for rr in &msg.additional_li {
+    if let RData::Opt {
+      ext_rcode_flags, ..
+    } = rr.rdata
+    {
+      if opt_seen {
+        return Err(DnsError::MalformedPkt);
+      }
+      opt_seen = true;
+      ext_rcode = (ext_rcode_flags >> 24) as u16;
+    }
+  }
+  Ok((ext_rcode << 4) | u16::from(msg.header.rcode_raw()))
+}
+
 /// Shared answer/authority record extractor over an already-decoded [`Message`].
 fn extract_msg_answers(
   msg: &Message,
   qtype_code: u16,
   mut on_record: impl FnMut(&RData) -> Result<()>,
 ) -> Result<ReplyHead> {
-  let rcode = msg.header.rcode_raw();
-  if rcode != RCode::NoError.code() && rcode != RCode::NxDomain.code() {
+  let rcode = full_rcode(msg)?;
+  if rcode != u16::from(RCode::NoError.code()) && rcode != u16::from(RCode::NxDomain.code()) {
     return Err(DnsError::ServerFail);
   }
+  let rcode = rcode as u8;
   if msg.header.is_tc() {
     return Ok(ReplyHead {
       truncated: true,
@@ -367,6 +393,14 @@ fn parse_header_answer(
     return Err(DnsError::ServerFail);
   }
   if header.is_tc() {
+    // Reject syntactically complete truncated replies that carry an extended
+    // error RCODE or duplicate OPT record instead of misclassifying them as TC.
+    if let Ok(msg) = Message::decode(pkt) {
+      let full = full_rcode(&msg)?;
+      if full != u16::from(RCode::NoError.code()) && full != u16::from(RCode::NxDomain.code()) {
+        return Err(DnsError::ServerFail);
+      }
+    }
     return Ok(ReplyHead {
       truncated: true,
       ad: header.is_ad(),
