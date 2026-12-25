@@ -685,3 +685,103 @@ fn local_wake_set_only_polls_woken_slots_and_guards_dropped_slots() {
     poll_cnt[1..500].iter().sum::<usize>() + poll_cnt[501..999].iter().sum::<usize>();
   assert_eq!(total_idle, 0, "idle slots must never be polled");
 }
+
+#[test]
+fn local_wake_set_cross_thread_clone_wake_and_drop_is_sound() {
+  const WORKER_CNT: usize = 4;
+  const ITERS: usize = 1000;
+
+  let wake_set = LocalWakeSet::new();
+  let stale_slot = wake_set.alloc_slot(0);
+  let stale_waker = stale_slot.waker().clone();
+  drop(stale_slot);
+
+  let mut active_slots = Vec::with_capacity(WORKER_CNT);
+  let mut done_slots = Vec::with_capacity(WORKER_CNT);
+  let mut worker_wakers = Vec::with_capacity(WORKER_CNT);
+  let mut done_wakers = Vec::with_capacity(WORKER_CNT);
+
+  for idx in 0..WORKER_CNT {
+    let slot = wake_set.alloc_slot(idx + 1);
+    let done = wake_set.alloc_slot(100 + idx);
+    worker_wakers.push(slot.waker().clone());
+    done_wakers.push(done.waker().clone());
+    active_slots.push(slot);
+    done_slots.push(done);
+  }
+
+  let stale_handle = thread::spawn(move || {
+    for _ in 0..ITERS {
+      let cloned = stale_waker.clone();
+      cloned.wake_by_ref();
+      cloned.wake();
+    }
+  });
+
+  let mut handles = Vec::with_capacity(WORKER_CNT + 1);
+  handles.push(stale_handle);
+  for (waker, done_waker) in worker_wakers.into_iter().zip(done_wakers) {
+    handles.push(thread::spawn(move || {
+      for _ in 0..ITERS {
+        let cloned = waker.clone();
+        cloned.wake();
+        waker.wake_by_ref();
+      }
+      drop(waker);
+      done_waker.wake();
+    }));
+  }
+
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(driver);
+  let active_polls = Rc::new(RefCell::new([0usize; WORKER_CNT]));
+  let done_seen = Rc::new(RefCell::new([false; WORKER_CNT]));
+  let stale_polls = Rc::new(Cell::new(0usize));
+
+  let active_ref = Rc::clone(&active_polls);
+  let done_ref = Rc::clone(&done_seen);
+  let stale_ref = Rc::clone(&stale_polls);
+
+  exec.block_on(async move {
+    let mut ready = Vec::new();
+    poll_fn(|cx| {
+      wake_set.arm_parent(cx.waker());
+      wake_set.drain_ready(&mut ready);
+      for &slot_idx in &ready {
+        if slot_idx == 0 {
+          stale_ref.set(stale_ref.get() + 1);
+        } else if (1..=WORKER_CNT).contains(&slot_idx) {
+          let i = slot_idx - 1;
+          LocalWakeSet::prepare_poll(&active_slots[i]);
+          let mut counts = active_ref.borrow_mut();
+          counts[i] += 1;
+        } else if (100..100 + WORKER_CNT).contains(&slot_idx) {
+          let i = slot_idx - 100;
+          LocalWakeSet::prepare_poll(&done_slots[i]);
+          done_ref.borrow_mut()[i] = true;
+        }
+      }
+      if done_ref.borrow().iter().all(|&done| done) {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+  });
+
+  for handle in handles {
+    handle
+      .join()
+      .expect("worker thread must complete without UB");
+  }
+  assert_eq!(
+    stale_polls.get(),
+    0,
+    "dropped slot must never become ready from cross-thread wakes"
+  );
+  assert!(
+    active_polls.borrow().iter().all(|&cnt| cnt >= 1),
+    "every active slot must be woken at least once across threads"
+  );
+}

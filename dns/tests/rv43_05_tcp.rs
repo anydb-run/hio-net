@@ -4,13 +4,13 @@
 
 use core::{
   cell::Cell,
-  future::Future,
+  future::{Future, poll_fn},
   net::{IpAddr, Ipv4Addr, SocketAddr},
-  pin::Pin,
+  pin::{Pin, pin},
   task::{Context, Poll},
   time::Duration,
 };
-use std::rc::Rc;
+use std::{rc::Rc, thread};
 
 use dns_wire::{CLASS_IN, Message, QType, RData, ResourceRecord};
 use hio_buf::{LocalBufMut, ReadRentExt, WriteRentExt};
@@ -18,7 +18,7 @@ use hio_dns::{
   AddrQType, DnsQuery, DnsServer, DnsServerCfg, DnsZoneReply, DnsZoneSpi, decode_reply,
   encode_query,
 };
-use hio_exec::{Executor, spawn_local, timeout, yield_now};
+use hio_exec::{Executor, spawn_blocking, spawn_local, timeout, yield_now};
 use hio_mock::{MockDriver, MockSock, MockUnboundSock};
 use hio_net::NetCore;
 use hio_sync::AbortSource;
@@ -498,5 +498,104 @@ fn tcp_server_1000_idle_connections_zero_redundant_polls_during_active_query() {
       .expect("serve_tcp task must join without panic")
       .expect("serve_tcp exits cleanly on abort");
     drop(idle_li);
+  });
+}
+
+struct BlockingWakeZone;
+
+impl DnsZoneSpi for BlockingWakeZone {
+  type Err = &'static str;
+
+  async fn lookup(&self, req: &DnsQuery<'_>) -> Result<DnsZoneReply, Self::Err> {
+    let mut job = pin!(None);
+    poll_fn(|cx| {
+      if job.is_none() {
+        let waker = cx.waker().clone();
+        job.set(Some(spawn_blocking(move || {
+          thread::sleep(Duration::from_millis(2));
+          let cloned = waker.clone();
+          cloned.wake_by_ref();
+          drop(cloned);
+          waker.wake();
+        })));
+      }
+      if let Some(handle) = job.as_mut().as_pin_mut() {
+        handle.poll(cx).map(|res| {
+          let _ = res;
+        })
+      } else {
+        Poll::Ready(())
+      }
+    })
+    .await;
+    Ok(DnsZoneReply::noerror(
+      true,
+      vec![ResourceRecord {
+        name: req.name_norm.to_owned(),
+        rclass: CLASS_IN,
+        ttl: 60,
+        rdata: RData::A([10, 0, 0, 99]),
+      }],
+    ))
+  }
+}
+
+#[test]
+fn tcp_server_cross_thread_blocking_zone_wakeup() {
+  const CLIENT_CNT: usize = 4;
+  let (exec, core) = setup();
+  exec.block_on(async {
+    let listener = TcpListener::bind(core.clone(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let stop = AbortSource::new();
+    let srv_stop = stop.token();
+    let srv_task = spawn_local(async move {
+      DnsServer::serve_tcp(
+        listener,
+        &BlockingWakeZone,
+        DnsServerCfg {
+          tcp_idle_timeout: Duration::from_secs(10),
+          max_tcp_conns: 16,
+          ..DnsServerCfg::default()
+        },
+        &srv_stop,
+      )
+      .await
+    });
+
+    let mut client_tasks = Vec::with_capacity(CLIENT_CNT);
+    for idx in 0..CLIENT_CNT {
+      let cli_core = core.clone();
+      client_tasks.push(spawn_local(async move {
+        let mut stream = TcpStream::connect(cli_core, addr)
+          .await
+          .expect("connect blocking zone client");
+        for q in 0..2u16 {
+          let id = 0x5000 + (idx as u16) * 16 + q;
+          let resp = send_tcp_dns_query(&mut stream, id, "blocking.example").await;
+          let parsed =
+            decode_reply(&resp, id, "blocking.example", AddrQType::A).expect("decode reply");
+          assert_eq!(
+            parsed.addr_li.as_slice(),
+            &[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))]
+          );
+        }
+      }));
+    }
+
+    for task in client_tasks {
+      timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cross-thread zone wakeup must finish promptly")
+        .expect("client task must join cleanly");
+    }
+
+    stop.abort();
+    timeout(Duration::from_secs(1), srv_task)
+      .await
+      .expect("serve_tcp must exit cleanly on abort")
+      .expect("serve_tcp task must join without panic")
+      .expect("serve_tcp exits cleanly");
   });
 }

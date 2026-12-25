@@ -5,99 +5,289 @@
 //! abort token) allocates one [`WakeSlot`] per active slot. Each slot hands its
 //! own [`Waker`] to its child future so only slots whose waker fired are
 //! polled on the next wakeup, avoiding `O(N)` full-set scans over idle slots.
+//!
+//! Because [`core::task::Waker`] is unconditionally `Send + Sync`, a child future
+//! may clone its waker and wake it from another core or a blocking worker
+//! pool. All waker-reachable state therefore uses atomic reference counting and
+//! synchronized readiness queues, while dropping the parent waker or notifying
+//! it happens outside the internal lock so re-entrant wakers cannot deadlock.
 
-use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
-use core::{
-  cell::{Cell, RefCell},
-  task::{RawWaker, RawWakerVTable, Waker},
-};
+use alloc::vec::Vec;
+use core::task::Waker;
 
-struct WakeHub {
-  parent: Option<Waker>,
-  ready_li: VecDeque<usize>,
-}
+/// Synchronized cross-thread waker storage behind [`LocalWakeSet`] and [`WakeSlot`].
+mod sync_wake {
+  #![expect(
+    clippy::disallowed_types,
+    reason = "WakeSlot exposes core::task::Waker which is unconditionally Send + Sync"
+  )]
 
-struct SlotTarget {
-  hub: Rc<RefCell<WakeHub>>,
-  slot: usize,
-  queued: Cell<bool>,
-  alive: Cell<bool>,
-}
+  use alloc::{collections::VecDeque, sync::Arc};
+  #[cfg(not(feature = "std"))]
+  use core::{
+    cell::UnsafeCell,
+    hint::spin_loop,
+    ops::{Deref, DerefMut},
+  };
+  use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    task::{RawWaker, RawWakerVTable, Waker},
+  };
+  #[cfg(feature = "std")]
+  use std::sync::{Mutex, MutexGuard, PoisonError};
 
-impl SlotTarget {
-  fn wake_by_ref(&self) {
-    if !self.alive.get() || self.queued.replace(true) {
-      return;
+  #[cfg(feature = "std")]
+  struct HubLock<T>(Mutex<T>);
+
+  #[cfg(feature = "std")]
+  impl<T> HubLock<T> {
+    #[inline]
+    const fn new(val: T) -> Self {
+      Self(Mutex::new(val))
     }
-    let parent = {
-      let mut hub = self.hub.borrow_mut();
-      hub.ready_li.push_back(self.slot);
-      hub.parent.take()
-    };
-    if let Some(waker) = parent {
-      waker.wake();
+
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, T> {
+      self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
   }
-}
 
-static SLOT_VTABLE: RawWakerVTable =
-  RawWakerVTable::new(slot_clone, slot_wake, slot_wake_by_ref, slot_drop);
+  #[cfg(not(feature = "std"))]
+  struct HubLock<T> {
+    locked: AtomicBool,
+    val: UnsafeCell<T>,
+  }
 
-/// Clones a slot waker without atomic operations on the owning core.
-///
-/// # Safety
-///
-/// `data` must be a non-null pointer previously produced by `Rc::into_raw` on
-/// a live `SlotTarget` with strong count at least one.
-unsafe fn slot_clone(data: *const ()) -> RawWaker {
-  let ptr = data.cast::<SlotTarget>();
-  // SAFETY: `data` came from `Rc::into_raw` on a live `SlotTarget` whose
-  // strong count remains >= 1 for the duration of this clone.
-  unsafe { Rc::increment_strong_count(ptr) };
-  RawWaker::new(data, &SLOT_VTABLE)
-}
+  // SAFETY: `locked` enforces exclusive access to `val` across threads when `T: Send`.
+  #[cfg(not(feature = "std"))]
+  unsafe impl<T: Send> Send for HubLock<T> {}
+  // SAFETY: `locked` enforces exclusive access to `val` across threads when `T: Send`.
+  #[cfg(not(feature = "std"))]
+  unsafe impl<T: Send> Sync for HubLock<T> {}
 
-/// Wakes the target slot and consumes this waker's strong reference.
-///
-/// # Safety
-///
-/// `data` must own one strong reference produced by `Rc::into_raw`.
-unsafe fn slot_wake(data: *const ()) {
-  // SAFETY: `wake` consumes this waker's strong reference to `SlotTarget`.
-  let target = unsafe { Rc::from_raw(data.cast::<SlotTarget>()) };
-  target.wake_by_ref();
-}
+  #[cfg(not(feature = "std"))]
+  struct HubGuard<'a, T>(&'a HubLock<T>);
 
-/// Wakes the target slot without consuming the waker.
-///
-/// # Safety
-///
-/// `data` must point to a live `SlotTarget` whose strong count remains >= 1
-/// across this call.
-unsafe fn slot_wake_by_ref(data: *const ()) {
-  let ptr = data.cast::<SlotTarget>();
-  // SAFETY: caller keeps the waker alive while calling `wake_by_ref`, so
-  // `SlotTarget` remains valid and only uses interior mutability.
-  let target = unsafe { &*ptr };
-  target.wake_by_ref();
-}
+  #[cfg(not(feature = "std"))]
+  impl<T> Deref for HubGuard<'_, T> {
+    type Target = T;
 
-/// Releases one strong reference to the target slot.
-///
-/// # Safety
-///
-/// `data` must own one strong reference produced by `Rc::into_raw`.
-unsafe fn slot_drop(data: *const ()) {
-  // SAFETY: `drop` consumes this waker's strong reference to `SlotTarget`.
-  drop(unsafe { Rc::from_raw(data.cast::<SlotTarget>()) });
+    #[inline]
+    fn deref(&self) -> &T {
+      // SAFETY: the guard holds the spin lock exclusively.
+      unsafe { &*self.0.val.get() }
+    }
+  }
+
+  #[cfg(not(feature = "std"))]
+  impl<T> DerefMut for HubGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+      // SAFETY: the guard holds the spin lock exclusively.
+      unsafe { &mut *self.0.val.get() }
+    }
+  }
+
+  #[cfg(not(feature = "std"))]
+  impl<T> Drop for HubGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+      self.0.locked.store(false, Ordering::Release);
+    }
+  }
+
+  #[cfg(not(feature = "std"))]
+  impl<T> HubLock<T> {
+    #[inline]
+    const fn new(val: T) -> Self {
+      Self {
+        locked: AtomicBool::new(false),
+        val: UnsafeCell::new(val),
+      }
+    }
+
+    #[inline]
+    fn lock(&self) -> HubGuard<'_, T> {
+      while self
+        .locked
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+      {
+        spin_loop();
+      }
+      HubGuard(self)
+    }
+  }
+
+  struct WakeHubState {
+    parent: Option<Waker>,
+    ready_li: VecDeque<usize>,
+  }
+
+  pub(super) struct WakeHub {
+    state: HubLock<WakeHubState>,
+  }
+
+  impl WakeHub {
+    #[inline]
+    pub(super) fn new() -> Self {
+      Self {
+        state: HubLock::new(WakeHubState {
+          parent: None,
+          ready_li: VecDeque::new(),
+        }),
+      }
+    }
+
+    #[inline]
+    pub(super) fn arm_parent(&self, parent_waker: &Waker) {
+      let same = self
+        .state
+        .lock()
+        .parent
+        .as_ref()
+        .is_some_and(|existing| existing.will_wake(parent_waker));
+      if same {
+        return;
+      }
+      let cloned = parent_waker.clone();
+      let displaced = self.state.lock().parent.replace(cloned);
+      drop(displaced);
+    }
+
+    #[inline]
+    fn push_ready(&self, slot: usize) -> Option<Waker> {
+      let mut state = self.state.lock();
+      state.ready_li.push_back(slot);
+      state.parent.take()
+    }
+
+    #[inline]
+    pub(super) fn drain_into(&self, out: &mut super::Vec<usize>) -> usize {
+      let mut state = self.state.lock();
+      while let Some(slot) = state.ready_li.pop_front() {
+        out.push(slot);
+      }
+      out.len()
+    }
+  }
+
+  pub(super) struct SlotTarget {
+    hub: Arc<WakeHub>,
+    slot: usize,
+    queued: AtomicBool,
+    alive: AtomicBool,
+  }
+
+  impl SlotTarget {
+    fn wake_by_ref(&self) {
+      if !self.alive.load(Ordering::Acquire) || self.queued.swap(true, Ordering::AcqRel) {
+        return;
+      }
+      if let Some(waker) = self.hub.push_ready(self.slot) {
+        waker.wake();
+      }
+    }
+
+    #[inline]
+    pub(super) fn prepare_poll(&self) {
+      self.queued.swap(false, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(super) fn mark_dead(&self) {
+      self.alive.store(false, Ordering::Release);
+    }
+  }
+
+  static SLOT_VTABLE: RawWakerVTable =
+    RawWakerVTable::new(slot_clone, slot_wake, slot_wake_by_ref, slot_drop);
+
+  /// Clones a slot waker safely from any thread.
+  ///
+  /// # Safety
+  ///
+  /// `data` must be a non-null pointer previously produced by `Arc::into_raw` on
+  /// a live `SlotTarget` with strong count at least one.
+  unsafe fn slot_clone(data: *const ()) -> RawWaker {
+    let ptr = data.cast::<SlotTarget>();
+    // SAFETY: `data` came from `Arc::into_raw` on a live `SlotTarget` whose
+    // strong count remains >= 1 for the duration of this clone.
+    unsafe { Arc::increment_strong_count(ptr) };
+    RawWaker::new(data, &SLOT_VTABLE)
+  }
+
+  /// Wakes the target slot and consumes this waker's strong reference.
+  ///
+  /// # Safety
+  ///
+  /// `data` must own one strong reference produced by `Arc::into_raw`.
+  unsafe fn slot_wake(data: *const ()) {
+    // SAFETY: `wake` consumes this waker's strong reference to `SlotTarget`.
+    let target = unsafe { Arc::from_raw(data.cast::<SlotTarget>()) };
+    target.wake_by_ref();
+  }
+
+  /// Wakes the target slot without consuming the waker.
+  ///
+  /// # Safety
+  ///
+  /// `data` must point to a live `SlotTarget` whose strong count remains >= 1
+  /// across this call.
+  unsafe fn slot_wake_by_ref(data: *const ()) {
+    let ptr = data.cast::<SlotTarget>();
+    // SAFETY: caller keeps the waker alive while calling `wake_by_ref`, so
+    // `SlotTarget` remains valid and uses only synchronized atomics and locks.
+    let target = unsafe { &*ptr };
+    target.wake_by_ref();
+  }
+
+  /// Releases one strong reference to the target slot.
+  ///
+  /// # Safety
+  ///
+  /// `data` must own one strong reference produced by `Arc::into_raw`.
+  unsafe fn slot_drop(data: *const ()) {
+    // SAFETY: `drop` consumes this waker's strong reference to `SlotTarget`.
+    drop(unsafe { Arc::from_raw(data.cast::<SlotTarget>()) });
+  }
+
+  #[inline]
+  pub(super) fn new_hub() -> Arc<WakeHub> {
+    Arc::new(WakeHub::new())
+  }
+
+  #[inline]
+  pub(super) fn new_slot(hub: &Arc<WakeHub>, slot: usize) -> (Arc<SlotTarget>, Waker) {
+    let target = Arc::new(SlotTarget {
+      hub: Arc::clone(hub),
+      slot,
+      queued: AtomicBool::new(false),
+      alive: AtomicBool::new(true),
+    });
+    let raw = RawWaker::new(
+      Arc::into_raw(Arc::clone(&target)).cast::<()>(),
+      &SLOT_VTABLE,
+    );
+    // SAFETY: `SLOT_VTABLE` obeys `RawWaker` clone/wake/wake_by_ref/drop
+    // reference-counting contracts for `Arc<SlotTarget>` across threads.
+    let waker = unsafe { Waker::from_raw(raw) };
+    (target, waker)
+  }
+
+  /// Handle alias owned by [`super::WakeSlot`].
+  pub(super) type SlotHandle = Arc<SlotTarget>;
+  /// Hub alias owned by [`super::LocalWakeSet`].
+  pub(super) type HubHandle = Arc<WakeHub>;
 }
 
 /// Per-slot wakeup handle owned alongside its child future.
 ///
 /// Dropping the slot marks it dead so any outstanding waker clones held by
-/// drivers or timers become no-ops before the child future is dropped.
+/// drivers, timers, or worker threads become no-ops before the child future is
+/// dropped.
 pub struct WakeSlot {
-  target: Rc<SlotTarget>,
+  target: sync_wake::SlotHandle,
   waker: Waker,
 }
 
@@ -112,14 +302,14 @@ impl WakeSlot {
 impl Drop for WakeSlot {
   #[inline]
   fn drop(&mut self) {
-    self.target.alive.set(false);
+    self.target.mark_dead();
   }
 }
 
-/// Single-core ready-slot multiplexer tracking which child slots woke since the
-/// last parent poll.
+/// Ready-slot multiplexer tracking which child slots woke since the last parent
+/// poll while permitting cross-thread wakeups through child [`Waker`] clones.
 pub struct LocalWakeSet {
-  hub: Rc<RefCell<WakeHub>>,
+  hub: sync_wake::HubHandle,
 }
 
 impl LocalWakeSet {
@@ -127,10 +317,7 @@ impl LocalWakeSet {
   #[inline]
   pub fn new() -> Self {
     Self {
-      hub: Rc::new(RefCell::new(WakeHub {
-        parent: None,
-        ready_li: VecDeque::new(),
-      })),
+      hub: sync_wake::new_hub(),
     }
   }
 
@@ -138,32 +325,12 @@ impl LocalWakeSet {
   /// parent task.
   #[inline]
   pub fn arm_parent(&self, parent_waker: &Waker) {
-    let same = self
-      .hub
-      .borrow()
-      .parent
-      .as_ref()
-      .is_some_and(|existing| existing.will_wake(parent_waker));
-    if same {
-      return;
-    }
-    let cloned = parent_waker.clone();
-    let displaced = self.hub.borrow_mut().parent.replace(cloned);
-    drop(displaced);
+    self.hub.arm_parent(parent_waker);
   }
 
   /// Allocates a [`WakeSlot`] bound to `slot` index.
   pub fn alloc_slot(&self, slot: usize) -> WakeSlot {
-    let target = Rc::new(SlotTarget {
-      hub: Rc::clone(&self.hub),
-      slot,
-      queued: Cell::new(false),
-      alive: Cell::new(true),
-    });
-    let raw = RawWaker::new(Rc::into_raw(Rc::clone(&target)).cast::<()>(), &SLOT_VTABLE);
-    // SAFETY: `SLOT_VTABLE` obeys `RawWaker` clone/wake/wake_by_ref/drop
-    // reference-counting contracts for `Rc<SlotTarget>` on the owning core.
-    let waker = unsafe { Waker::from_raw(raw) };
+    let (target, waker) = sync_wake::new_slot(&self.hub, slot);
     WakeSlot { target, waker }
   }
 
@@ -171,18 +338,14 @@ impl LocalWakeSet {
   /// future so a wake arriving during the poll is preserved.
   #[inline]
   pub fn prepare_poll(slot: &WakeSlot) {
-    slot.target.queued.set(false);
+    slot.target.prepare_poll();
   }
 
   /// Drains all currently ready slot indices into `out` and returns the count.
   #[inline]
   pub fn drain_ready(&self, out: &mut Vec<usize>) -> usize {
     out.clear();
-    let mut hub = self.hub.borrow_mut();
-    while let Some(slot) = hub.ready_li.pop_front() {
-      out.push(slot);
-    }
-    out.len()
+    self.hub.drain_into(out)
   }
 }
 
