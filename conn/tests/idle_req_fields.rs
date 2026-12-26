@@ -47,9 +47,7 @@ fn idle_park_req_fields_drive_expiry_and_tenant_isolation() {
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(async move {
     let core = NetCore::new(Rc::clone(&driver));
-    let mut pool =
-      IdleConnPool::<MockDriver, ReqSession>::new(core.clone(), Duration::from_millis(20), 16)
-        .expect("pool");
+    let mut pool = IdleConnPool::<MockDriver, ReqSession>::new(core.clone(), 16).expect("pool");
     let slots = pool.slot_handle();
 
     let t1 = NonZeroU64::new(101).expect("tenant 1");

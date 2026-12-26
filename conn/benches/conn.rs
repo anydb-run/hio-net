@@ -4,7 +4,7 @@ use core::hint::black_box;
 use std::{
   io::{self, Write},
   rc::Rc,
-  time::{Duration, Instant},
+  time::Instant,
 };
 
 use hio_buf::BufPool;
@@ -178,9 +178,7 @@ fn bench_idle_pool_cycle(out: &mut impl Write) -> io::Result<()> {
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(async move {
     let core = NetCore::new(Rc::clone(&driver));
-    let mut pool =
-      IdleConnPool::<MockDriver, BenchSession>::new(core.clone(), Duration::from_secs(1), 64)
-        .expect("pool");
+    let mut pool = IdleConnPool::<MockDriver, BenchSession>::new(core.clone(), 64).expect("pool");
     let abort_src = AbortSource::new();
     const ITERS: usize = 10_000;
 

@@ -141,7 +141,7 @@ pub struct CoreCfg {
   pub idle_park_delay: Duration,
   /// Idle time after which the overlay moves to a cold page arena.
   pub deep_idle: Duration,
-  /// Coarse idle sweep interval, normally one second.
+  /// Retained compatibility knob; idle deadlines are driven by the hierarchical timing wheel.
   pub idle_sweep: Duration,
   /// Connections harvested from one idle readiness wait.
   pub idle_batch: usize,
@@ -301,12 +301,8 @@ where
     let stat = CoreStat::new();
     let (event_tx, event_rx) = mpsc::channel(EVENT_INBOX_CAP);
     let (wake_tx, wake) = mpsc::channel(1);
-    let idle = IdleConnPool::new_with_wake(
-      listener.core().clone(),
-      cfg.idle_sweep,
-      cfg.idle_batch,
-      wake_tx.clone(),
-    )?;
+    let idle =
+      IdleConnPool::new_with_wake(listener.core().clone(), cfg.idle_batch, wake_tx.clone())?;
     Ok(Self {
       handler: Rc::new(handler),
       hook: Rc::new(hook),

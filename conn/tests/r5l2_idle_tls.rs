@@ -2,13 +2,17 @@
 //! and `R5L2_14` (`TlsAcceptorSlot` SNI kTLS config, async PEM reload, and
 //! targeted wildcard invalidation).
 
-use core::{cell::Cell, num::NonZeroU64, time::Duration};
+use core::{
+  cell::Cell, error::Error as CoreError, num::NonZeroU64, result::Result as CoreResult,
+  time::Duration,
+};
 use std::{
   env::temp_dir,
   fs,
   process::id,
   rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
+  thread,
+  time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use hio_buf::BufPool;
@@ -20,7 +24,7 @@ use hio_conn::{
   DehydratedOverlay, IdleConnPool, IdleParkReq, IdleSession, IdleSlot, IdleSlotObserver, IdleTls,
   Result, TlsAcceptorSlot, TlsSource, TlsSourceTable,
 };
-use hio_exec::{Executor, join, sleep, spawn_local};
+use hio_exec::{Executor, join, sleep, spawn_local, yield_now};
 use hio_mock::MockDriver;
 use hio_net::NetCore;
 use hio_slab::SlabKey;
@@ -58,9 +62,7 @@ fn idle_pool_10000_steady_sweeps_reclaim_aborts_without_full_scan() {
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(async move {
     let core = NetCore::new(Rc::clone(&driver));
-    let mut pool =
-      IdleConnPool::<MockDriver, SteadySession>::new(core.clone(), Duration::from_millis(10), 64)
-        .expect("pool");
+    let mut pool = IdleConnPool::<MockDriver, SteadySession>::new(core.clone(), 64).expect("pool");
 
     let target_slot_key = Rc::new(Cell::new(None::<SlabKey>));
     struct CaptureFirst(Rc<Cell<Option<SlabKey>>>);
@@ -163,6 +165,127 @@ fn idle_pool_10000_steady_sweeps_reclaim_aborts_without_full_scan() {
     let _ = pool.close_remaining();
     let _ = pool.reclaim_idle();
   });
+}
+
+#[test]
+fn idle_pool_10000_post_park_external_abort_source_reclaims_targeted_slots()
+-> CoreResult<(), Box<dyn CoreError>> {
+  const TOTAL: usize = 10_000;
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new())?;
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let mut pool = IdleConnPool::<MockDriver, SteadySession>::new(core.clone(), 64)?;
+
+    let steady_abort = AbortSource::new();
+    let target_abort = AbortSource::new();
+    let mut clients = Vec::with_capacity(TOTAL);
+    for idx in 1..=TOTAL {
+      let (c, s) = driver.tcp_pair()?;
+      clients.push(TcpStream::from_raw_sock(core.clone(), c));
+      let abort = if matches!(idx, 100 | 5000 | 9999) {
+        target_abort.token()
+      } else {
+        steady_abort.token()
+      };
+      pool.park_keyed(
+        idx as u64,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core.clone(), s),
+          tls: IdleTls::Plain,
+          abort,
+          session: SteadySession,
+          idle_timeout_ms: 0,
+          deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
+        },
+      )?;
+    }
+    assert_eq!(pool.len(), TOTAL);
+    // Let all newly spawned AbortToken watcher tasks complete their initial poll
+    // (`COOP_BUDGET = 61` per root yield) so they park on their AbortTokens before `abort()`.
+    for _ in 0..400 {
+      yield_now().await;
+    }
+
+    // Steady sweeps with zero aborts leave every slot parked.
+    for _ in 0..100 {
+      let out = pool.sweep();
+      assert!(out.resumed_li.is_empty());
+      assert!(out.expired_li.is_empty());
+    }
+
+    // Triggering the external AbortSource after parking must enqueue only its
+    // 3 bound slots without scanning the remaining 9,997 steady slots.
+    target_abort.abort();
+    yield_now().await;
+    yield_now().await;
+    let out = pool.sweep();
+    let mut ids: Vec<u64> = out.resumed_li.iter().map(|conn| conn.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![100, 5000, 9999]);
+    assert_eq!(pool.len(), TOTAL - 3);
+
+    // Subsequent sweeps keep all remaining 9,997 connections parked.
+    let after = pool.sweep();
+    assert!(after.resumed_li.is_empty());
+    assert_eq!(pool.len(), TOTAL - 3);
+
+    let _ = pool.close_remaining();
+    let _ = pool.reclaim_idle();
+    Ok(())
+  })
+}
+
+#[test]
+fn wild_neg_index_100k_dedup_and_ghost_eviction_preserve_live_entries() {
+  let table = TlsSourceTable::new();
+
+  // 100,000 distinct misses under one suffix deduplicate in O(1) amortized time.
+  for idx in 0..100_000_usize {
+    let host = format!("sub-{idx}.victim.example");
+    table.record_wild_miss("victim.example", &host);
+  }
+  assert_eq!(table.wild_neg_stat(), (100_000, 100_000));
+
+  // Duplicate misses allocate nothing new and keep capacity at 100,000.
+  for idx in 0..1_000_usize {
+    let host = format!("sub-{idx}.victim.example");
+    table.record_wild_miss("victim.example", &host);
+  }
+  assert_eq!(table.wild_neg_stat(), (100_000, 100_000));
+
+  let drained = table.take_wild_misses("victim.example");
+  assert_eq!(drained.len(), 100_000);
+  assert_eq!(table.wild_neg_stat(), (0, 0));
+
+  // Mixed workload: 90,000 under `a.example` + 10,000 under `b.example`, then
+  // `take_wild_misses("a.example")` leaves ghosts in FIFO while live_cnt drops
+  // to 10,000. Adding 90,000 under `c.example` must NOT prematurely evict `b.example`.
+  for idx in 0..90_000_usize {
+    table.record_wild_miss("a.example", &format!("x-{idx}.a.example"));
+  }
+  for idx in 0..10_000_usize {
+    table.record_wild_miss("b.example", &format!("keep-{idx}.b.example"));
+  }
+  assert_eq!(table.take_wild_misses("a.example").len(), 90_000);
+  assert_eq!(table.wild_neg_stat().0, 10_000);
+
+  for idx in 0..90_000_usize {
+    table.record_wild_miss("c.example", &format!("c-{idx}.c.example"));
+  }
+  assert_eq!(table.wild_neg_stat().0, 100_000);
+  assert_eq!(table.take_wild_misses("b.example").len(), 10_000);
+  assert_eq!(table.wild_neg_stat().0, 90_000);
+
+  // Pushing back past 100,000 live entries bounds both live_cnt and order queue.
+  for idx in 0..20_000_usize {
+    table.record_wild_miss("d.example", &format!("d-{idx}.d.example"));
+  }
+  let (live_cnt, order_len) = table.wild_neg_stat();
+  assert_eq!(live_cnt, 100_000);
+  assert!(order_len <= 200_000);
 }
 
 async fn tls_handshake_sni(
@@ -309,10 +432,11 @@ fn tls_acceptor_slot_arm_reload_on_loads_pem_off_core() {
     });
 
     driver.inject_signal(SignalKind::Hangup);
-    for _ in 0..30 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && Rc::ptr_eq(&initial, &slot.get()) {
       sleep(Duration::from_millis(2)).await;
-      if !Rc::ptr_eq(&initial, &slot.get()) {
-        break;
+      if Rc::ptr_eq(&initial, &slot.get()) {
+        thread::sleep(Duration::from_millis(1));
       }
     }
     ticker.await.expect("ticker");

@@ -290,6 +290,11 @@ impl TlsAcceptorSlot {
 
   /// Builds an SNI slot with an explicit pool, table, and store policy.
   ///
+  /// Preserves `cfg.ktls()` without silent override. Under
+  /// [`CertStoreCfg::new()`], `ktls` defaults to `false` (keeping TLS 1.3
+  /// session tickets enabled); callers requiring kTLS offload must set
+  /// [`CertStoreCfg::with_ktls(true)`](hio_cert::CertStoreCfg::with_ktls).
+  ///
   /// # Errors
   ///
   /// Returns a store or rustls configuration failure.
@@ -299,7 +304,7 @@ impl TlsAcceptorSlot {
     alpn_li: Vec<Vec<u8>>,
     cfg: CertStoreCfg,
   ) -> Result<Self> {
-    let cfg = cfg.with_alpn_tcp(alpn_li.clone()).with_ktls(true);
+    let cfg = cfg.with_alpn_tcp(alpn_li.clone());
     let build = build_store(&table, &cfg, &pool);
     Ok(Self {
       inner: Rc::new(SlotInner {
@@ -314,7 +319,8 @@ impl TlsAcceptorSlot {
     })
   }
 
-  /// Builds an SNI slot with explicit pool and host list using the default store policy.
+  /// Builds an SNI slot with explicit pool and host list using the default
+  /// kTLS-enabled store policy (`CertStoreCfg::new().with_ktls(true)`).
   ///
   /// # Errors
   ///
@@ -324,10 +330,16 @@ impl TlsAcceptorSlot {
     pool: Rc<BufPool>,
     alpn_li: Vec<Vec<u8>>,
   ) -> Result<Self> {
-    Self::with_pool_table(table_from(source_li), pool, alpn_li, CertStoreCfg::new())
+    Self::with_pool_table(
+      table_from(source_li),
+      pool,
+      alpn_li,
+      CertStoreCfg::new().with_ktls(true),
+    )
   }
 
-  /// Builds an SNI slot with explicit pool, host list, and store policy.
+  /// Builds an SNI slot with explicit pool, host list, and store policy,
+  /// respecting `cfg.ktls()` verbatim.
   ///
   /// # Errors
   ///

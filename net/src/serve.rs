@@ -291,9 +291,7 @@ pub trait Acceptor: Sized {
         let handler = Rc::clone(&handler);
         try_spawn_local(async move {
           let _permit = permit;
-          let res = (*handler)(conn).await;
-          drop(_permit);
-          res
+          (*handler)(conn).await
         })?;
       }
     }

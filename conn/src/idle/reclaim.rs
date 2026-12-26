@@ -48,6 +48,12 @@ impl ReclaimTick {
   pub(super) fn mark(&self) {
     self.dirty.set(true);
   }
+
+  /// Returns a handle that wakes the owning idle driver loop.
+  #[inline]
+  pub(super) fn wake_clone(&self) -> mpsc::Sender<()> {
+    self.wake.clone()
+  }
 }
 
 impl ReclaimHook for ReclaimTick {

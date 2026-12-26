@@ -1,10 +1,12 @@
 //! Generic shared parked-slot table with generation-checked slab storage.
 
-use core::{cell::RefCell, mem::take, num::NonZeroU64};
+use core::{cell::RefCell, num::NonZeroU64};
 use std::rc::Rc;
 
+use hio_exec::JoinHandle;
 use hio_slab::{PagedGenSlab, SlabKey};
 use hio_trait::{IdleKey, IdlePollDriver, TcpDriver};
+use ihash::HashMap;
 
 use super::{IdleConnPool, slot::IdleSlot};
 
@@ -23,12 +25,53 @@ pub trait IdleSlotObserver<S> {
   fn on_clear(&mut self);
 }
 
+/// Non-generic external `AbortToken` inbox and watcher registry (`'static` regardless of `S`).
+#[derive(Default)]
+pub(super) struct IdleAbortInbox {
+  /// Slots signalled by external `AbortToken` watchers, verified against `slot_slab` on sweep.
+  pending_external: Vec<SlabKey>,
+  /// Per-slot external `AbortToken` watcher tasks cancelled upon slot removal.
+  abort_watches: HashMap<u64, JoinHandle<()>>,
+}
+
+impl IdleAbortInbox {
+  /// Records one externally triggered slot abort and clears its finished watcher entry.
+  pub(super) fn record_external_abort(&mut self, key: SlabKey) {
+    self.pending_external.push(key);
+    self.abort_watches.remove(&key.encode());
+  }
+
+  fn cancel_watch(&mut self, key: SlabKey) {
+    if let Some(watch) = self.abort_watches.remove(&key.encode()) {
+      watch.abort();
+    }
+  }
+
+  fn clear(&mut self) {
+    self.pending_external.clear();
+    for (_, watch) in self.abort_watches.drain() {
+      watch.abort();
+    }
+  }
+
+  fn reclaim(&mut self) {
+    if self.pending_external.is_empty() && self.pending_external.capacity() > 64 {
+      self.pending_external = Vec::new();
+    }
+    if self.abort_watches.is_empty() && self.abort_watches.capacity() > 64 {
+      self.abort_watches = HashMap::default();
+    }
+  }
+}
+
 /// Paged table of parked slots plus the aborted list.
 pub(super) struct IdleSlotTable<S> {
   /// Generation-guarded slot storage shared with the socket set.
   slot_slab: PagedGenSlab<IdleSlot<S>>,
   /// Slots marked aborted, pending a sweep.
   aborted: Vec<SlabKey>,
+  /// Non-generic external abort inbox shared with local watcher futures.
+  inbox: Rc<RefCell<IdleAbortInbox>>,
   /// Optional per-core lifecycle observer for external secondary indices.
   observer: Option<Box<dyn IdleSlotObserver<S>>>,
 }
@@ -38,6 +81,7 @@ impl<S> Default for IdleSlotTable<S> {
     Self {
       slot_slab: PagedGenSlab::new(),
       aborted: Vec::new(),
+      inbox: Rc::new(RefCell::new(IdleAbortInbox::default())),
       observer: None,
     }
   }
@@ -102,14 +146,38 @@ impl<S> IdleSlotHandle<S> {
     let mut table = self.inner.borrow_mut();
     let IdleSlotTable {
       slot_slab,
+      inbox,
       observer,
       ..
     } = &mut *table;
     let removed = slot_slab.remove(key)?;
+    inbox.borrow_mut().cancel_watch(key);
     if let Some(obs) = observer.as_deref_mut() {
       obs.on_remove(key, &removed);
     }
     Some(removed)
+  }
+
+  /// Returns a `'static` shared handle to the external abort watcher inbox.
+  pub(super) fn abort_inbox(&self) -> Rc<RefCell<IdleAbortInbox>> {
+    Rc::clone(&self.inner.borrow().inbox)
+  }
+
+  /// Registers an external `AbortToken` watcher handle for a live non-aborted slot.
+  pub(super) fn set_abort_watch(&self, key: SlabKey, handle: JoinHandle<()>) {
+    let table = self.inner.borrow();
+    if table.slot_slab.get(key).is_some_and(|slot| !slot.abort) {
+      if let Some(prev) = table
+        .inbox
+        .borrow_mut()
+        .abort_watches
+        .insert(key.encode(), handle)
+      {
+        prev.abort();
+      }
+    } else {
+      handle.abort();
+    }
   }
 
   /// Borrows one slot through the shared table.
@@ -137,18 +205,32 @@ impl<S> IdleSlotHandle<S> {
   pub(super) fn take_aborted_into(&self, out: &mut Vec<IdleKey>) {
     out.clear();
     let mut table = self.inner.borrow_mut();
-    if table.aborted.is_empty() {
-      return;
-    }
-    let aborted = take(&mut table.aborted);
-    for slot_key in &aborted {
-      if let Some(slot) = table.slot_slab.get(*slot_key) {
-        out.push(slot.key);
+    let IdleSlotTable {
+      slot_slab,
+      aborted,
+      inbox,
+      ..
+    } = &mut *table;
+    if !aborted.is_empty() {
+      let mut inbox_mut = inbox.borrow_mut();
+      for slot_key in aborted.drain(..) {
+        inbox_mut.cancel_watch(slot_key);
+        if let Some(slot) = slot_slab.get(slot_key) {
+          out.push(slot.key);
+        }
       }
     }
-    let mut reusable = aborted;
-    reusable.clear();
-    table.aborted = reusable;
+    let mut inbox_mut = inbox.borrow_mut();
+    if !inbox_mut.pending_external.is_empty() {
+      for slot_key in inbox_mut.pending_external.drain(..) {
+        if let Some(slot) = slot_slab.get_mut(slot_key)
+          && !slot.abort
+        {
+          slot.abort = true;
+          out.push(slot.key);
+        }
+      }
+    }
   }
 
   /// Clears every slot and pending abort entry during a forced close.
@@ -156,6 +238,7 @@ impl<S> IdleSlotHandle<S> {
     let mut table = self.inner.borrow_mut();
     table.slot_slab = PagedGenSlab::new();
     table.aborted.clear();
+    table.inbox.borrow_mut().clear();
     if let Some(obs) = table.observer.as_deref_mut() {
       obs.on_clear();
     }
@@ -172,6 +255,7 @@ impl<S> IdleSlotHandle<S> {
     if table.aborted.is_empty() && table.aborted.capacity() > 64 {
       table.aborted = Vec::new();
     }
+    table.inbox.borrow_mut().reclaim();
     table.slot_slab.reclaim_idle(now_ns)
   }
 
@@ -192,13 +276,20 @@ impl<S> IdleSlotHandle<S> {
   /// Marks the parked slot at `key` aborted and returns whether it existed.
   pub fn abort_slot(&self, key: SlabKey) -> bool {
     let mut table = self.inner.borrow_mut();
-    let Some(slot) = table.slot_slab.get_mut(key) else {
+    let IdleSlotTable {
+      slot_slab,
+      aborted,
+      inbox,
+      ..
+    } = &mut *table;
+    let Some(slot) = slot_slab.get_mut(key) else {
       return false;
     };
     if !slot.abort {
       slot.abort = true;
-      table.aborted.push(key);
+      aborted.push(key);
     }
+    inbox.borrow_mut().cancel_watch(key);
     true
   }
 
@@ -215,6 +306,7 @@ impl<S> IdleSlotHandle<S> {
       }
     }
     table.aborted.extend(fresh);
+    table.inbox.borrow_mut().clear();
     cnt
   }
 
@@ -241,6 +333,12 @@ impl<S> IdleSlotHandle<S> {
       if !slot.abort {
         slot.abort = true;
         fresh.push(slot_key);
+      }
+    }
+    if !fresh.is_empty() {
+      let mut inbox_mut = table.inbox.borrow_mut();
+      for &slot_key in &fresh {
+        inbox_mut.cancel_watch(slot_key);
       }
     }
     table.aborted.extend(fresh);

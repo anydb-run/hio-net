@@ -10,7 +10,7 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use hio_exec::{Executor, now_ns, spawn_local, yield_now};
+use hio_exec::{Executor, JoinHandle, JoinResultExt, now_ns, spawn_local, yield_now};
 use hio_mock::MockDriver;
 use hio_net::{Acceptor, retry_accept};
 use hio_test_support::block_on;
@@ -338,55 +338,200 @@ fn serve_concurrent_with_limit_releases_permit_when_loop_or_handler_drops() {
   let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(async move {
+    struct DropCountingAcceptor {
+      total: usize,
+      accepted: Rc<Cell<usize>>,
+      stall_after: usize,
+    }
+
+    impl Acceptor for DropCountingAcceptor {
+      type Conn = usize;
+
+      fn accept_next(&self) -> impl Future<Output = IoResult<usize>> {
+        let accepted = Rc::clone(&self.accepted);
+        let total = self.total;
+        let stall_after = self.stall_after;
+        poll_fn(move |_| {
+          let idx = accepted.get();
+          if idx >= stall_after && idx < total {
+            return Poll::Pending;
+          }
+          accepted.set(idx + 1);
+          Poll::Ready(if idx < total {
+            Ok(idx)
+          } else {
+            Err(IoError::new(ErrorKind::InvalidInput))
+          })
+        })
+      }
+    }
+
+    // 1. Cancel/drop the accept loop future while it is suspended waiting for a permit
+    //    (max_concurrent == 2 saturated), then let in-flight handlers finish cleanly.
+    let gate_loop = Rc::new(Cell::new(false));
+    let active_loop = Rc::new(Cell::new(0usize));
+    let accepted_loop = Rc::new(Cell::new(0usize));
+    let completed_loop = Rc::new(Cell::new(0usize));
+
+    let loop_listener = DropCountingAcceptor {
+      total: 4,
+      accepted: Rc::clone(&accepted_loop),
+      stall_after: usize::MAX,
+    };
+    let h_gate = Rc::clone(&gate_loop);
+    let h_active = Rc::clone(&active_loop);
+    let h_done = Rc::clone(&completed_loop);
+    let srv = spawn_local(async move {
+      loop_listener
+        .serve_concurrent_with_limit(2, move |_conn: usize| {
+          let gate = Rc::clone(&h_gate);
+          let active = Rc::clone(&h_active);
+          let done = Rc::clone(&h_done);
+          async move {
+            struct Guard(Rc<Cell<usize>>);
+            impl Drop for Guard {
+              fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+              }
+            }
+            active.set(active.get() + 1);
+            let _guard = Guard(active);
+            while !gate.get() {
+              yield_now().await;
+            }
+            done.set(done.get() + 1);
+            Ok(())
+          }
+        })
+        .await
+    });
+
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    assert_eq!(active_loop.get(), 2);
+    assert_eq!(accepted_loop.get(), 2);
+
+    // Cancel and drop the accept-loop future while suspended inside permit acquisition.
+    srv.cancel();
+    assert!(srv.await.is_cancelled());
+
+    // Release the two in-flight handlers; their permits drop cleanly after WaitClear ran.
+    gate_loop.set(true);
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    assert_eq!(active_loop.get(), 0);
+    assert_eq!(completed_loop.get(), 2);
+    assert_eq!(accepted_loop.get(), 2);
+
+    // 2. Drop a pinned accept-loop future while it is suspended in `accept_next` holding a permit.
+    let accepted_stall = Rc::new(Cell::new(0usize));
+    let stall_listener = DropCountingAcceptor {
+      total: 4,
+      accepted: Rc::clone(&accepted_stall),
+      stall_after: 0,
+    };
+    {
+      let mut pinned_loop = pin!(stall_listener.serve_concurrent_with_limit(1, async |_| Ok(())));
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(matches!(pinned_loop.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert_eq!(accepted_stall.get(), 0);
+
+    // 3. Cancel a spawned task via JoinHandle::cancel() while max_concurrent == 2 is saturated;
+    //    verify the permit is returned so subsequent connections 2 and 3 are accepted and finish.
+    let gate_1 = Rc::new(Cell::new(false));
     let active = Rc::new(Cell::new(0usize));
     let peak = Rc::new(Cell::new(0usize));
-    let completed = Rc::new(Cell::new(0usize));
-    let srv_active = Rc::clone(&active);
-    let srv_peak = Rc::clone(&peak);
-    let srv_completed = Rc::clone(&completed);
+    let accepted = Rc::new(Cell::new(0usize));
+    let completed = Rc::new(RefCell::new(Vec::new()));
+    let cancel_slot: Rc<RefCell<Option<JoinHandle<()>>>> = Rc::new(RefCell::new(None));
 
-    let listener = TestAcceptor::new(4);
-    let out = listener
-      .serve_concurrent_with_limit(2, move |conn: usize| {
-        let active = Rc::clone(&srv_active);
-        let peak = Rc::clone(&srv_peak);
-        let completed = Rc::clone(&srv_completed);
-        async move {
-          struct DropCounter {
-            active: Rc<Cell<usize>>,
-          }
-          impl Drop for DropCounter {
-            fn drop(&mut self) {
-              self.active.set(self.active.get() - 1);
+    let listener = DropCountingAcceptor {
+      total: 4,
+      accepted: Rc::clone(&accepted),
+      stall_after: usize::MAX,
+    };
+    let s_gate1 = Rc::clone(&gate_1);
+    let s_active = Rc::clone(&active);
+    let s_peak = Rc::clone(&peak);
+    let s_done = Rc::clone(&completed);
+    let s_cancel = Rc::clone(&cancel_slot);
+    let srv2 = spawn_local(async move {
+      listener
+        .serve_concurrent_with_limit(2, move |conn: usize| {
+          let gate1 = Rc::clone(&s_gate1);
+          let active = Rc::clone(&s_active);
+          let peak = Rc::clone(&s_peak);
+          let done = Rc::clone(&s_done);
+          let cancel_slot = Rc::clone(&s_cancel);
+          async move {
+            struct Guard(Rc<Cell<usize>>);
+            impl Drop for Guard {
+              fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+              }
             }
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            let _guard = Guard(active);
+            if conn == 0 {
+              let child = spawn_local(pending::<()>());
+              *cancel_slot.borrow_mut() = Some(child);
+              while cancel_slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
+              {
+                yield_now().await;
+              }
+              return Err(IoError::new(ErrorKind::Interrupted));
+            }
+            if conn == 1 {
+              while !gate1.get() {
+                yield_now().await;
+              }
+            }
+            done.borrow_mut().push(conn);
+            Ok(())
           }
-          active.set(active.get() + 1);
-          peak.set(peak.get().max(active.get()));
-          let _guard = DropCounter {
-            active: Rc::clone(&active),
-          };
-          if conn == 0 {
-            // Simulate cancelling an inner sub-future while active.
-            let mut stalled = pin!(pending::<()>());
-            let mut cx = Context::from_waker(Waker::noop());
-            let _ = stalled.as_mut().poll(&mut cx);
-            return Err(IoError::new(ErrorKind::TimedOut));
-          }
-          yield_now().await;
-          completed.set(completed.get() + 1);
-          Ok(())
-        }
-      })
-      .await;
-    assert_eq!(
-      out.expect_err("accept exhaustion ends loop").kind(),
-      ErrorKind::InvalidInput
+        })
+        .await
+    });
+
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    assert_eq!(active.get(), 2);
+    assert_eq!(accepted.get(), 2);
+
+    // Externally cancel the spawned work for conn 0; its handler drops its permit
+    // and the live loop accepts and completes conn 2 while conn 1 stays active.
+    if let Some(child) = cancel_slot.borrow().as_ref() {
+      child.cancel();
+    }
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    assert!(
+      accepted.get() >= 3,
+      "releasing conn 0 permit must admit conn 2, accepted={}",
+      accepted.get()
     );
+    assert!(peak.get() <= 2);
+
+    gate_1.set(true);
+    let srv2_res = srv2.await;
+    assert!(matches!(
+      srv2_res,
+      Ok(Err(ref err)) if err.kind() == ErrorKind::InvalidInput
+    ));
     for _ in 0..8 {
       yield_now().await;
     }
     assert_eq!(active.get(), 0);
-    assert!(peak.get() <= 2);
-    assert_eq!(completed.get(), 3);
+    assert_eq!(peak.get(), 2);
+    assert_eq!(*completed.borrow(), [2, 3, 1]);
   });
 }

@@ -16,7 +16,9 @@ mod wheel;
 use core::{mem::replace, num::NonZeroU64, time::Duration};
 use std::{rc::Rc, time::Instant};
 
-use hio_exec::{ReclaimId, timeout_at, try_now_ms, try_register_reclaim, unregister_reclaim};
+use hio_exec::{
+  ReclaimId, timeout_at, try_now_ms, try_register_reclaim, try_spawn_local, unregister_reclaim,
+};
 use hio_net::NetCore;
 use hio_slab::SlabKey;
 use hio_sync::{AbortSource, AbortToken, mpsc};
@@ -140,23 +142,17 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
   /// # Errors
   ///
   /// Returns the driver failure of the underlying idle set.
-  pub fn new(core: NetCore<D>, sweep: Duration, batch: usize) -> Result<Self> {
+  pub fn new(core: NetCore<D>, batch: usize) -> Result<Self> {
     let (wake, _rx) = mpsc::channel(1);
-    Self::new_with_wake(core, sweep, batch, wake)
+    Self::new_with_wake(core, batch, wake)
   }
 
-  /// Creates an empty idle pool whose reclaim tick also wakes the driver.
+  /// Creates an empty idle pool whose reclaim and abort notifications wake the driver.
   ///
   /// # Errors
   ///
   /// Returns the driver failure of the underlying idle set.
-  pub fn new_with_wake(
-    core: NetCore<D>,
-    sweep: Duration,
-    batch: usize,
-    wake: mpsc::Sender<()>,
-  ) -> Result<Self> {
-    let _ = sweep;
+  pub fn new_with_wake(core: NetCore<D>, batch: usize, wake: mpsc::Sender<()>) -> Result<Self> {
     let set = IdleTcpSet::new(core)?;
     let reclaim = Rc::new(ReclaimTick::new(wake));
     let start = Instant::now();
@@ -215,7 +211,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     if req.tls.has_buffered_read() {
       return Err(Error::IdleWouldBlock);
     }
-    let pre_aborted = req.abort.is_aborted();
+    let abort_token = req.abort.clone();
     let now_ms = self.now_ms();
     let (slot, io) = self.make_slot(id, req, now_ms);
     let deadline = slot.wheel_deadline();
@@ -231,6 +227,19 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
         return Err(Error::from(err));
       }
     };
+    self.finish_park(slot_key, key, deadline, now_ms, abort_token);
+    Ok(key)
+  }
+
+  /// Links a newly parked slot into the timing wheel, external abort watch, and reclaim tick.
+  fn finish_park(
+    &mut self,
+    slot_key: SlabKey,
+    key: IdleKey,
+    deadline: u64,
+    now_ms: u64,
+    abort_token: AbortToken,
+  ) {
     let wheel_pos = if deadline == 0 {
       NO_NODE
     } else {
@@ -239,12 +248,21 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     self
       .slot_handle
       .bind_key_and_wheel(slot_key, key, wheel_pos);
-    if pre_aborted {
+    if abort_token.is_aborted() {
       self.slot_handle.abort_slot(slot_key);
+    } else {
+      let inbox = self.slot_handle.abort_inbox();
+      let watcher_wake = self.reclaim.wake_clone();
+      if let Ok(handle) = try_spawn_local(async move {
+        abort_token.aborted().await;
+        inbox.borrow_mut().record_external_abort(slot_key);
+        let _ = watcher_wake.try_send(());
+      }) {
+        self.slot_handle.set_abort_watch(slot_key, handle);
+      }
     }
     self.key_li.push(key);
     self.mark_reclaim_dirty();
-    Ok(key)
   }
 
   /// Builds an `IdleSlot` before registration in `set`.
@@ -301,7 +319,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     if req.tls.has_buffered_read() {
       return Err(Error::IdleWouldBlock);
     }
-    let pre_aborted = req.abort.is_aborted();
+    let abort_token = req.abort.clone();
     let now_ms = self.now_ms();
     let (slot, io) = self.make_slot(id, req, now_ms);
     let deadline = slot.wheel_deadline();
@@ -313,19 +331,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
         self.slot_handle.remove(failed);
         Error::from(err)
       })?;
-    let wheel_pos = if deadline == 0 {
-      NO_NODE
-    } else {
-      self.wheel.insert(key, deadline, now_ms)
-    };
-    self
-      .slot_handle
-      .bind_key_and_wheel(slot_key, key, wheel_pos);
-    if pre_aborted {
-      self.slot_handle.abort_slot(slot_key);
-    }
-    self.key_li.push(key);
-    self.mark_reclaim_dirty();
+    self.finish_park(slot_key, key, deadline, now_ms, abort_token);
     Ok(key)
   }
 

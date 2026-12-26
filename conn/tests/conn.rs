@@ -206,9 +206,7 @@ fn idle_conn_pool_park_inline_deep_sleep_expiry_and_hup() {
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(async move {
     let core = NetCore::new(Rc::clone(&driver));
-    let mut pool =
-      IdleConnPool::<MockDriver, TestSession>::new(core.clone(), Duration::from_millis(50), 16)
-        .expect("pool");
+    let mut pool = IdleConnPool::<MockDriver, TestSession>::new(core.clone(), 16).expect("pool");
 
     let (client_sock, server_sock) = driver.tcp_pair().expect("tcp_pair");
     let mut client_raw = TcpStream::from_raw_sock(core.clone(), client_sock);
@@ -892,9 +890,7 @@ fn idle_slot_observer_tracks_insert_and_remove() {
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(async move {
     let core = NetCore::new(Rc::clone(&driver));
-    let mut pool =
-      IdleConnPool::<MockDriver, EchoSession>::new(core.clone(), Duration::from_millis(50), 16)
-        .expect("pool");
+    let mut pool = IdleConnPool::<MockDriver, EchoSession>::new(core.clone(), 16).expect("pool");
 
     let (_c1, s1) = driver.tcp_pair().expect("tcp_pair 1");
     let (_c2, s2) = driver.tcp_pair().expect("tcp_pair 2");

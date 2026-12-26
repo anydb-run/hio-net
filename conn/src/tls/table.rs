@@ -12,7 +12,7 @@ use hio_cert_trait::{CertBundle, CertLoader, CertScope, ExpiredCert};
 use hio_exec::try_spawn_blocking;
 use hio_sync::mpsc;
 use hio_trait::IoError;
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
 
@@ -98,19 +98,31 @@ pub(super) struct WildSource {
 
 /// One tracked negative miss recorded under a wildcard suffix.
 struct WildMissEntry {
-  /// Normalized wildcard suffix.
-  suffix: Box<str>,
-  /// Missed child hostname.
-  host: Box<str>,
+  /// Normalized wildcard suffix shared with `by_wild`.
+  suffix: Rc<str>,
+  /// Missed child hostname shared with `by_wild`.
+  host: Rc<str>,
 }
 
 /// Bounded index of missed wildcard-child hosts for targeted invalidation.
 #[derive(Default)]
 struct WildNegIndex {
   /// Missed child hosts grouped by wildcard suffix.
-  by_wild: HashMap<Box<str>, Vec<Box<str>>>,
+  by_wild: HashMap<Rc<str>, HashSet<Rc<str>>>,
   /// Insertion order for bounded FIFO eviction.
   order: VecDeque<WildMissEntry>,
+  /// Live unique `(suffix, host)` count inside `by_wild`.
+  live_cnt: usize,
+}
+
+/// Compacts ghost entries left in `order` by prior `take_wild_misses` calls.
+fn compact_wild_order(neg: &mut WildNegIndex) {
+  let by_wild = &neg.by_wild;
+  neg.order.retain(|entry| {
+    by_wild
+      .get(entry.suffix.as_ref())
+      .is_some_and(|set| set.contains(entry.host.as_ref()))
+  });
 }
 
 /// State shared by every clone of one source table.
@@ -188,40 +200,87 @@ impl TlsSourceTable {
 
   /// Records a negative cache miss under `suffix` so inserting `*.suffix` later
   /// invalidates only affected child keys.
-  pub(super) fn record_wild_miss(&self, suffix: &str, host: &str) {
-    let suffix_key: Box<str> = suffix.into();
-    let host_key: Box<str> = host.into();
+  #[doc(hidden)]
+  pub fn record_wild_miss(&self, suffix: &str, host: &str) {
     let mut neg = self.inner.wild_neg.borrow_mut();
-    while neg.order.len() >= MAX_TRACKED_WILD_NEG {
-      if let Some(old) = neg.order.pop_front()
-        && let Some(li) = neg.by_wild.get_mut(old.suffix.as_ref())
-      {
-        if let Some(pos) = li.iter().position(|h| h.as_ref() == old.host.as_ref()) {
-          li.swap_remove(pos);
+    let WildNegIndex {
+      by_wild,
+      order,
+      live_cnt,
+    } = &mut *neg;
+    if by_wild.get(suffix).is_some_and(|set| set.contains(host)) {
+      return;
+    }
+    while *live_cnt >= MAX_TRACKED_WILD_NEG {
+      let Some(old) = order.pop_front() else {
+        break;
+      };
+      let remove_suffix = if let Some(hosts) = by_wild.get_mut(old.suffix.as_ref()) {
+        if hosts.remove(old.host.as_ref()) {
+          *live_cnt = live_cnt.saturating_sub(1);
         }
-        if li.is_empty() {
-          neg.by_wild.remove(old.suffix.as_ref());
-        }
+        hosts.is_empty()
+      } else {
+        false
+      };
+      if remove_suffix {
+        by_wild.remove(old.suffix.as_ref());
       }
     }
-    let list = neg.by_wild.entry(suffix_key.clone()).or_default();
-    if !list.iter().any(|h| h.as_ref() == host_key.as_ref()) {
-      list.push(host_key.clone());
-      neg.order.push_back(WildMissEntry {
-        suffix: suffix_key,
-        host: host_key,
-      });
+    if order.len() >= MAX_TRACKED_WILD_NEG.saturating_mul(2) {
+      compact_wild_order(&mut neg);
     }
+    let WildNegIndex {
+      by_wild,
+      order,
+      live_cnt,
+    } = &mut *neg;
+    let host_rc: Rc<str> = Rc::from(host);
+    let existing_suffix = by_wild.get_key_value(suffix).map(|(key, _)| Rc::clone(key));
+    let suffix_rc = match existing_suffix {
+      Some(existing) => {
+        if let Some(set) = by_wild.get_mut(existing.as_ref()) {
+          set.insert(Rc::clone(&host_rc));
+        }
+        existing
+      }
+      None => {
+        let fresh: Rc<str> = Rc::from(suffix);
+        let mut set = HashSet::default();
+        set.insert(Rc::clone(&host_rc));
+        by_wild.insert(Rc::clone(&fresh), set);
+        fresh
+      }
+    };
+    *live_cnt = live_cnt.saturating_add(1);
+    order.push_back(WildMissEntry {
+      suffix: suffix_rc,
+      host: host_rc,
+    });
   }
 
   /// Drains missed child hosts previously recorded under `suffix`.
-  pub(super) fn take_wild_misses(&self, suffix: &str) -> Vec<Box<str>> {
+  #[doc(hidden)]
+  pub fn take_wild_misses(&self, suffix: &str) -> Vec<Rc<str>> {
     let mut neg = self.inner.wild_neg.borrow_mut();
-    let out = neg.by_wild.remove(suffix).unwrap_or_default();
+    let Some(removed) = neg.by_wild.remove(suffix) else {
+      return Vec::new();
+    };
+    neg.live_cnt = neg.live_cnt.saturating_sub(removed.len());
     if neg.by_wild.is_empty() {
       neg.order.clear();
+    } else if neg.order.len() >= MAX_TRACKED_WILD_NEG.saturating_mul(2) {
+      compact_wild_order(&mut neg);
     }
-    out
+    removed.into_iter().collect()
+  }
+
+  /// Live tracked wildcard-miss count and FIFO queue length for diagnostics.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn wild_neg_stat(&self) -> (usize, usize) {
+    let neg = self.inner.wild_neg.borrow();
+    (neg.live_cnt, neg.order.len())
   }
 
   /// Resolves the source and scope of one request without loading it.
