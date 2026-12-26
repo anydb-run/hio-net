@@ -24,7 +24,13 @@ all-features = true
 
 [features]
 default = ["std"]
-std = ["hio_trait/std", "hio_buf/std", "hio_exec/std", "thiserror/std"]
+std = [
+  "hio_trait/std",
+  "hio_buf/std",
+  "hio_exec/std",
+  "hio_sync/std",
+  "thiserror/std"
+]
 
 [dependencies.thiserror]
 version = "2.0.21"
@@ -43,6 +49,11 @@ default-features = false
 [dependencies.hio_exec]
 path = "../../core/exec"
 version = "0.2.4"
+default-features = false
+
+[dependencies.hio_sync]
+path = "../../core/sync"
+version = "0.2.2"
 default-features = false
 
 [dev-dependencies.hio_mock]

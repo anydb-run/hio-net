@@ -416,7 +416,7 @@ fn serve_concurrent_with_limit_releases_permit_when_loop_or_handler_drops() {
     srv.cancel();
     assert!(srv.await.is_cancelled());
 
-    // Release the two in-flight handlers; their permits drop cleanly after WaitClear ran.
+    // Release the two in-flight handlers; their permits drop cleanly after the semaphore waiter cleared.
     gate_loop.set(true);
     for _ in 0..8 {
       yield_now().await;

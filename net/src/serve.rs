@@ -7,14 +7,10 @@
 //! accepted connection.
 
 use alloc::rc::Rc;
-use core::{
-  cell::{Cell, RefCell},
-  future::{Future, poll_fn},
-  task::{Poll, Waker},
-  time::Duration,
-};
+use core::{future::Future, time::Duration};
 
 use hio_exec::{sleep, try_spawn_local};
+use hio_sync::{MAX_PERMIT, Semaphore};
 use hio_trait::{ErrorKind, IoError, IoResult};
 
 /// Default connection backlog of the convenience listener constructors.
@@ -22,68 +18,6 @@ pub const DEFAULT_BACKLOG: i32 = 1024;
 
 /// Default upper bound on concurrent in-flight connection tasks per listener.
 pub const DEFAULT_MAX_CONCURRENT: usize = 1024;
-
-/// Single-core semaphore gate capping concurrent spawned handler tasks.
-struct ConcurrencyGate {
-  avail: Cell<usize>,
-  waiter: RefCell<Option<Waker>>,
-}
-
-/// Clears a pending waiter slot if acquisition is cancelled before completion.
-struct WaitClear<'a>(&'a ConcurrencyGate);
-
-impl Drop for WaitClear<'_> {
-  fn drop(&mut self) {
-    self.0.waiter.borrow_mut().take();
-  }
-}
-
-/// Permit guard that releases one concurrency slot on task completion, error,
-/// or cancellation.
-struct PermitGuard {
-  gate: Rc<ConcurrencyGate>,
-}
-
-impl Drop for PermitGuard {
-  fn drop(&mut self) {
-    self.gate.avail.set(self.gate.avail.get() + 1);
-    if let Some(waker) = self.gate.waiter.borrow_mut().take() {
-      waker.wake();
-    }
-  }
-}
-
-impl ConcurrencyGate {
-  /// Creates a gate admitting up to `max_concurrent` active handler tasks.
-  fn new(max_concurrent: usize) -> Self {
-    Self {
-      avail: Cell::new(max_concurrent),
-      waiter: RefCell::new(None),
-    }
-  }
-
-  /// Waits until one concurrency permit is available and returns its RAII guard.
-  async fn acquire(gate: &Rc<Self>) -> PermitGuard {
-    let _clear = WaitClear(gate);
-    poll_fn(|cx| {
-      let avail = gate.avail.get();
-      if avail > 0 {
-        gate.avail.set(avail - 1);
-        gate.waiter.borrow_mut().take();
-        Poll::Ready(PermitGuard {
-          gate: Rc::clone(gate),
-        })
-      } else {
-        let mut slot = gate.waiter.borrow_mut();
-        if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-          *slot = Some(cx.waker().clone());
-        }
-        Poll::Pending
-      }
-    })
-    .await
-  }
-}
 
 /// Pause before accepting again after the kernel ran out of descriptors or
 /// buffers.
@@ -284,9 +218,12 @@ pub trait Acceptor: Sized {
         return Err(IoError::new(ErrorKind::InvalidInput));
       }
       let handler = Rc::new(handler);
-      let gate = Rc::new(ConcurrencyGate::new(max_concurrent));
+      let gate = Rc::new(Semaphore::new(max_concurrent.min(MAX_PERMIT)));
       loop {
-        let permit = ConcurrencyGate::acquire(&gate).await;
+        let permit = gate
+          .acquire_owned(1)
+          .await
+          .map_err(|_| IoError::new(ErrorKind::BrokenPipe))?;
         let conn = accept_retry(&self).await?;
         let handler = Rc::clone(&handler);
         try_spawn_local(async move {

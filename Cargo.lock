@@ -265,6 +265,7 @@ dependencies = [
  "hio_buf",
  "hio_exec",
  "hio_mock",
+ "hio_sync",
  "hio_test_support",
  "hio_trait",
  "thiserror",
