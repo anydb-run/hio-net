@@ -200,8 +200,7 @@ impl TlsSourceTable {
 
   /// Records a negative cache miss under `suffix` so inserting `*.suffix` later
   /// invalidates only affected child keys.
-  #[doc(hidden)]
-  pub fn record_wild_miss(&self, suffix: &str, host: &str) {
+  pub(super) fn record_wild_miss(&self, suffix: &str, host: &str) {
     let mut neg = self.inner.wild_neg.borrow_mut();
     let WildNegIndex {
       by_wild,
@@ -260,8 +259,7 @@ impl TlsSourceTable {
   }
 
   /// Drains missed child hosts previously recorded under `suffix`.
-  #[doc(hidden)]
-  pub fn take_wild_misses(&self, suffix: &str) -> Vec<Rc<str>> {
+  pub(super) fn take_wild_misses(&self, suffix: &str) -> Vec<Rc<str>> {
     let mut neg = self.inner.wild_neg.borrow_mut();
     let Some(removed) = neg.by_wild.remove(suffix) else {
       return Vec::new();
@@ -273,14 +271,6 @@ impl TlsSourceTable {
       compact_wild_order(&mut neg);
     }
     removed.into_iter().collect()
-  }
-
-  /// Live tracked wildcard-miss count and FIFO queue length for diagnostics.
-  #[doc(hidden)]
-  #[must_use]
-  pub fn wild_neg_stat(&self) -> (usize, usize) {
-    let neg = self.inner.wild_neg.borrow();
-    (neg.live_cnt, neg.order.len())
   }
 
   /// Resolves the source and scope of one request without loading it.

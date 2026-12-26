@@ -21,8 +21,8 @@ use hio_cert::{
   client::{ClientVerifyMode, tls_connector},
 };
 use hio_conn::{
-  DehydratedOverlay, IdleConnPool, IdleParkReq, IdleSession, IdleSlot, IdleSlotObserver, IdleTls,
-  Result, TlsAcceptorSlot, TlsSource, TlsSourceTable,
+  DehydratedOverlay, IdleConnPool, IdleParkReq, IdleSession, IdleSlot, IdleSlotObserver, IdleTake,
+  IdleTls, Result, TlsAcceptorSlot, TlsSource, TlsSourceTable,
 };
 use hio_exec::{Executor, join, sleep, spawn_local, yield_now};
 use hio_mock::MockDriver;
@@ -30,7 +30,7 @@ use hio_net::NetCore;
 use hio_slab::SlabKey;
 use hio_sync::AbortSource;
 use hio_tcp::TcpStream;
-use hio_trait::{DriverCfg, SignalKind};
+use hio_trait::{DriverCfg, IdleEvent, SignalKind};
 
 const CERT_DER: &[u8] = include_bytes!("../../../core/test/fixture/certs/localhost.der");
 const ALT_CERT_DER: &[u8] =
@@ -203,11 +203,9 @@ fn idle_pool_10000_post_park_external_abort_source_reclaims_targeted_slots()
       )?;
     }
     assert_eq!(pool.len(), TOTAL);
-    // Let all newly spawned AbortToken watcher tasks complete their initial poll
-    // (`COOP_BUDGET = 61` per root yield) so they park on their AbortTokens before `abort()`.
-    for _ in 0..400 {
-      yield_now().await;
-    }
+    // Deduplicated watchers spawn only 2 tasks for all 10,000 slots, so a single
+    // root yield (`COOP_BUDGET = 61`) guarantees every watcher parks on its AbortToken.
+    yield_now().await;
 
     // Steady sweeps with zero aborts leave every slot parked.
     for _ in 0..100 {
@@ -239,53 +237,165 @@ fn idle_pool_10000_post_park_external_abort_source_reclaims_targeted_slots()
 }
 
 #[test]
-fn wild_neg_index_100k_dedup_and_ghost_eviction_preserve_live_entries() {
-  let table = TlsSourceTable::new();
+fn idle_pool_park_without_executor_returns_error_and_rolls_back()
+-> CoreResult<(), Box<dyn CoreError>> {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new())?;
+  let core = NetCore::new(Rc::clone(&driver));
+  let mut pool = IdleConnPool::<MockDriver, SteadySession>::new(core.clone(), 16)?;
+  let (_client, server) = driver.tcp_pair()?;
+  let abort_src = AbortSource::new();
 
-  // 100,000 distinct misses under one suffix deduplicate in O(1) amortized time.
-  for idx in 0..100_000_usize {
-    let host = format!("sub-{idx}.victim.example");
-    table.record_wild_miss("victim.example", &host);
-  }
-  assert_eq!(table.wild_neg_stat(), (100_000, 100_000));
+  let res = pool.park_keyed(
+    77,
+    IdleParkReq {
+      io: TcpStream::from_raw_sock(core, server),
+      tls: IdleTls::Plain,
+      abort: abort_src.token(),
+      session: SteadySession,
+      idle_timeout_ms: 0,
+      deep_delay_ms: 0,
+      tenant_id: None,
+      deadline_ms: None,
+    },
+  );
+  assert!(res.is_err());
+  assert!(pool.is_empty());
+  Ok(())
+}
 
-  // Duplicate misses allocate nothing new and keep capacity at 100,000.
-  for idx in 0..1_000_usize {
-    let host = format!("sub-{idx}.victim.example");
-    table.record_wild_miss("victim.example", &host);
-  }
-  assert_eq!(table.wild_neg_stat(), (100_000, 100_000));
+#[test]
+fn idle_pool_abort_watch_detach_keeps_group_alive_until_last_slot_leaves()
+-> CoreResult<(), Box<dyn CoreError>> {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new())?;
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let mut pool = IdleConnPool::<MockDriver, SteadySession>::new(core.clone(), 16)?;
 
-  let drained = table.take_wild_misses("victim.example");
-  assert_eq!(drained.len(), 100_000);
-  assert_eq!(table.wild_neg_stat(), (0, 0));
+    let shared_abort = AbortSource::new();
+    let detached_abort = AbortSource::new();
+    let mut clients = Vec::new();
+    let mut park_one = |id: u64, abort| -> CoreResult<_, Box<dyn CoreError>> {
+      let (c, s) = driver.tcp_pair()?;
+      clients.push(TcpStream::from_raw_sock(core.clone(), c));
+      let key = pool.park_keyed(
+        id,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core.clone(), s),
+          tls: IdleTls::Plain,
+          abort,
+          session: SteadySession,
+          idle_timeout_ms: 0,
+          deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
+        },
+      )?;
+      Ok(key)
+    };
 
-  // Mixed workload: 90,000 under `a.example` + 10,000 under `b.example`, then
-  // `take_wild_misses("a.example")` leaves ghosts in FIFO while live_cnt drops
-  // to 10,000. Adding 90,000 under `c.example` must NOT prematurely evict `b.example`.
-  for idx in 0..90_000_usize {
-    table.record_wild_miss("a.example", &format!("x-{idx}.a.example"));
-  }
-  for idx in 0..10_000_usize {
-    table.record_wild_miss("b.example", &format!("keep-{idx}.b.example"));
-  }
-  assert_eq!(table.take_wild_misses("a.example").len(), 90_000);
-  assert_eq!(table.wild_neg_stat().0, 10_000);
+    let k1 = park_one(1, shared_abort.token())?;
+    let k2 = park_one(2, shared_abort.token())?;
+    let _k3 = park_one(3, shared_abort.token())?;
+    let k4 = park_one(4, detached_abort.token())?;
+    yield_now().await;
 
-  for idx in 0..90_000_usize {
-    table.record_wild_miss("c.example", &format!("c-{idx}.c.example"));
-  }
-  assert_eq!(table.wild_neg_stat().0, 100_000);
-  assert_eq!(table.take_wild_misses("b.example").len(), 10_000);
-  assert_eq!(table.wild_neg_stat().0, 90_000);
+    // Detach k1 and k2 (leaving k3 in `shared_abort`) and detach k4 (last in `detached_abort`).
+    assert_eq!(pool.close_key(k1), Some(1));
+    let resumed = pool.resume_event(IdleEvent {
+      key: k2,
+      hup: false,
+    });
+    assert!(matches!(resumed.take, Some(IdleTake::Resumed(conn)) if conn.id == 2));
+    assert_eq!(pool.close_key(k4), Some(4));
 
-  // Pushing back past 100,000 live entries bounds both live_cnt and order queue.
-  for idx in 0..20_000_usize {
-    table.record_wild_miss("d.example", &format!("d-{idx}.d.example"));
-  }
-  let (live_cnt, order_len) = table.wild_neg_stat();
-  assert_eq!(live_cnt, 100_000);
-  assert!(order_len <= 200_000);
+    detached_abort.abort();
+    shared_abort.abort();
+    yield_now().await;
+    yield_now().await;
+
+    let out = pool.sweep();
+    assert_eq!(out.resumed_li.len(), 1);
+    assert_eq!(out.resumed_li[0].id, 3);
+    assert!(pool.is_empty());
+    Ok(())
+  })
+}
+
+#[test]
+fn wild_neg_index_dedup_and_bounded_eviction_via_acceptor_slot()
+-> CoreResult<(), Box<dyn CoreError>> {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new())?;
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let pool = Rc::new(BufPool::new());
+
+    let table = TlsSourceTable::new();
+    let slot = TlsAcceptorSlot::with_pool_table(
+      table,
+      Rc::clone(&pool),
+      vec![b"h2".to_vec()],
+      CertStoreCfg::new().with_max_neg_cnt(64),
+    )?;
+
+    // 40 distinct misses under `victim.example` plus duplicate retries keep neg_cnt == 40
+    // and never re-invoke the loader for already negative-cached child hosts.
+    for idx in 0..40_usize {
+      let host = format!("sub-{idx}.victim.example");
+      assert!(!tls_handshake_sni(&driver, &core, &slot, &pool, &host).await);
+    }
+    assert_eq!(slot.load_cnt(), Some(40));
+    assert_eq!(slot.neg_cnt(), Some(40));
+
+    for idx in 0..10_usize {
+      let host = format!("sub-{idx}.victim.example");
+      assert!(!tls_handshake_sni(&driver, &core, &slot, &pool, &host).await);
+    }
+    assert_eq!(slot.load_cnt(), Some(40));
+    assert_eq!(slot.neg_cnt(), Some(40));
+
+    // Record 10 misses under `stay.example`, then insert `*.victim.example`:
+    // targeted invalidation must evict all 40 `victim.example` entries while
+    // preserving every `stay.example` negative entry.
+    for idx in 0..10_usize {
+      let host = format!("keep-{idx}.stay.example");
+      assert!(!tls_handshake_sni(&driver, &core, &slot, &pool, &host).await);
+    }
+    assert_eq!(slot.load_cnt(), Some(50));
+    assert_eq!(slot.neg_cnt(), Some(50));
+
+    slot.insert(
+      "*.victim.example",
+      TlsSource::der(CERT_DER.to_vec(), KEY_DER.to_vec()),
+    )?;
+    assert_eq!(slot.neg_cnt(), Some(10));
+
+    // `victim.example` children now handshake cleanly (`load_cnt` loads wildcard once),
+    // whereas `stay.example` remains negatively cached without triggering a load.
+    assert!(tls_handshake_sni(&driver, &core, &slot, &pool, "sub-0.victim.example").await);
+    assert_eq!(slot.load_cnt(), Some(51));
+    assert!(tls_handshake_sni(&driver, &core, &slot, &pool, "sub-1.victim.example").await);
+    assert_eq!(slot.load_cnt(), Some(51));
+    assert!(!tls_handshake_sni(&driver, &core, &slot, &pool, "keep-0.stay.example").await);
+    assert_eq!(slot.load_cnt(), Some(51));
+
+    // Flooding past `max_neg_cnt = 64` enforces bounded negative cache size.
+    for idx in 0..90_usize {
+      let host = format!("flood-{idx}.other.example");
+      assert!(!tls_handshake_sni(&driver, &core, &slot, &pool, &host).await);
+    }
+    assert!(slot.neg_cnt().is_some_and(|cnt| cnt <= 64));
+
+    // Inserting `*.stay.example` clears any remaining `stay.example` negatives and serves them.
+    slot.insert(
+      "*.stay.example",
+      TlsSource::der(CERT_DER.to_vec(), KEY_DER.to_vec()),
+    )?;
+    assert!(tls_handshake_sni(&driver, &core, &slot, &pool, "keep-0.stay.example").await);
+    assert!(tls_handshake_sni(&driver, &core, &slot, &pool, "keep-9.stay.example").await);
+    Ok(())
+  })
 }
 
 async fn tls_handshake_sni(

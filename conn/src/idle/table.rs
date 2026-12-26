@@ -6,7 +6,7 @@ use std::rc::Rc;
 use hio_exec::JoinHandle;
 use hio_slab::{PagedGenSlab, SlabKey};
 use hio_trait::{IdleKey, IdlePollDriver, TcpDriver};
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 
 use super::{IdleConnPool, slot::IdleSlot};
 
@@ -25,32 +25,71 @@ pub trait IdleSlotObserver<S> {
   fn on_clear(&mut self);
 }
 
+/// Deduplicated watcher state shared by parked slots holding the same [`AbortToken`] id.
+struct AbortWatchEntry {
+  /// Encoded generation-checked slot keys (`SlabKey::encode()`) watching this token.
+  slot_set: HashSet<u64>,
+  /// Single background task awaiting `abort_token.aborted()` for the whole group.
+  task: JoinHandle<()>,
+}
+
 /// Non-generic external `AbortToken` inbox and watcher registry (`'static` regardless of `S`).
 #[derive(Default)]
 pub(super) struct IdleAbortInbox {
   /// Slots signalled by external `AbortToken` watchers, verified against `slot_slab` on sweep.
   pending_external: Vec<SlabKey>,
-  /// Per-slot external `AbortToken` watcher tasks cancelled upon slot removal.
-  abort_watches: HashMap<u64, JoinHandle<()>>,
+  /// Deduplicated external `AbortToken` watcher tasks keyed by `AbortToken::id()`.
+  abort_watches: HashMap<usize, AbortWatchEntry>,
 }
 
 impl IdleAbortInbox {
-  /// Records one externally triggered slot abort and clears its finished watcher entry.
-  pub(super) fn record_external_abort(&mut self, key: SlabKey) {
-    self.pending_external.push(key);
-    self.abort_watches.remove(&key.encode());
+  /// Attaches `key` to an active watcher for `token_id`, returning `true` when reused.
+  pub(super) fn attach_existing(&mut self, token_id: usize, key: SlabKey) -> bool {
+    let Some(entry) = self.abort_watches.get_mut(&token_id) else {
+      return false;
+    };
+    entry.slot_set.insert(key.encode());
+    true
   }
 
-  fn cancel_watch(&mut self, key: SlabKey) {
-    if let Some(watch) = self.abort_watches.remove(&key.encode()) {
-      watch.abort();
+  /// Registers a newly spawned watcher task for `token_id` and its first live slot `key`.
+  pub(super) fn insert_watch(&mut self, token_id: usize, key: SlabKey, task: JoinHandle<()>) {
+    let mut slot_set = HashSet::default();
+    slot_set.insert(key.encode());
+    if let Some(prev) = self
+      .abort_watches
+      .insert(token_id, AbortWatchEntry { slot_set, task })
+    {
+      prev.task.abort();
+    }
+  }
+
+  /// Records one externally triggered abort for all live slots sharing `token_id`.
+  pub(super) fn record_external_abort_group(&mut self, token_id: usize) {
+    if let Some(entry) = self.abort_watches.remove(&token_id) {
+      self
+        .pending_external
+        .extend(entry.slot_set.into_iter().map(SlabKey::decode));
+    }
+  }
+
+  fn detach_watch(&mut self, token_id: usize, key: SlabKey) {
+    let empty = {
+      let Some(entry) = self.abort_watches.get_mut(&token_id) else {
+        return;
+      };
+      entry.slot_set.remove(&key.encode());
+      entry.slot_set.is_empty()
+    };
+    if empty && let Some(removed) = self.abort_watches.remove(&token_id) {
+      removed.task.abort();
     }
   }
 
   fn clear(&mut self) {
     self.pending_external.clear();
-    for (_, watch) in self.abort_watches.drain() {
-      watch.abort();
+    for (_, entry) in self.abort_watches.drain() {
+      entry.task.abort();
     }
   }
 
@@ -151,7 +190,9 @@ impl<S> IdleSlotHandle<S> {
       ..
     } = &mut *table;
     let removed = slot_slab.remove(key)?;
-    inbox.borrow_mut().cancel_watch(key);
+    inbox
+      .borrow_mut()
+      .detach_watch(removed.abort_token.id(), key);
     if let Some(obs) = observer.as_deref_mut() {
       obs.on_remove(key, &removed);
     }
@@ -161,23 +202,6 @@ impl<S> IdleSlotHandle<S> {
   /// Returns a `'static` shared handle to the external abort watcher inbox.
   pub(super) fn abort_inbox(&self) -> Rc<RefCell<IdleAbortInbox>> {
     Rc::clone(&self.inner.borrow().inbox)
-  }
-
-  /// Registers an external `AbortToken` watcher handle for a live non-aborted slot.
-  pub(super) fn set_abort_watch(&self, key: SlabKey, handle: JoinHandle<()>) {
-    let table = self.inner.borrow();
-    if table.slot_slab.get(key).is_some_and(|slot| !slot.abort) {
-      if let Some(prev) = table
-        .inbox
-        .borrow_mut()
-        .abort_watches
-        .insert(key.encode(), handle)
-      {
-        prev.abort();
-      }
-    } else {
-      handle.abort();
-    }
   }
 
   /// Borrows one slot through the shared table.
@@ -214,8 +238,8 @@ impl<S> IdleSlotHandle<S> {
     if !aborted.is_empty() {
       let mut inbox_mut = inbox.borrow_mut();
       for slot_key in aborted.drain(..) {
-        inbox_mut.cancel_watch(slot_key);
         if let Some(slot) = slot_slab.get(slot_key) {
+          inbox_mut.detach_watch(slot.abort_token.id(), slot_key);
           out.push(slot.key);
         }
       }
@@ -285,11 +309,12 @@ impl<S> IdleSlotHandle<S> {
     let Some(slot) = slot_slab.get_mut(key) else {
       return false;
     };
+    let token_id = slot.abort_token.id();
     if !slot.abort {
       slot.abort = true;
       aborted.push(key);
     }
-    inbox.borrow_mut().cancel_watch(key);
+    inbox.borrow_mut().detach_watch(token_id, key);
     true
   }
 
@@ -324,6 +349,7 @@ impl<S> IdleSlotHandle<S> {
   pub fn abort_where(&self, mut pred: impl FnMut(&IdleSlot<S>) -> bool) -> usize {
     let mut table = self.inner.borrow_mut();
     let mut fresh = Vec::new();
+    let mut detach_li = Vec::new();
     let mut cnt = 0_usize;
     for (slot_key, slot) in table.slot_slab.iter_mut() {
       if !pred(slot) {
@@ -333,12 +359,13 @@ impl<S> IdleSlotHandle<S> {
       if !slot.abort {
         slot.abort = true;
         fresh.push(slot_key);
+        detach_li.push((slot.abort_token.id(), slot_key));
       }
     }
-    if !fresh.is_empty() {
+    if !detach_li.is_empty() {
       let mut inbox_mut = table.inbox.borrow_mut();
-      for &slot_key in &fresh {
-        inbox_mut.cancel_watch(slot_key);
+      for (token_id, slot_key) in detach_li {
+        inbox_mut.detach_watch(token_id, slot_key);
       }
     }
     table.aborted.extend(fresh);

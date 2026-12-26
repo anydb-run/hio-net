@@ -227,7 +227,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
         return Err(Error::from(err));
       }
     };
-    self.finish_park(slot_key, key, deadline, now_ms, abort_token);
+    self.finish_park(slot_key, key, deadline, now_ms, abort_token)?;
     Ok(key)
   }
 
@@ -239,30 +239,49 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     deadline: u64,
     now_ms: u64,
     abort_token: AbortToken,
-  ) {
-    let wheel_pos = if deadline == 0 {
-      NO_NODE
-    } else {
-      self.wheel.insert(key, deadline, now_ms)
-    };
-    self
-      .slot_handle
-      .bind_key_and_wheel(slot_key, key, wheel_pos);
+  ) -> Result<()> {
     if abort_token.is_aborted() {
+      let wheel_pos = if deadline == 0 {
+        NO_NODE
+      } else {
+        self.wheel.insert(key, deadline, now_ms)
+      };
+      self
+        .slot_handle
+        .bind_key_and_wheel(slot_key, key, wheel_pos);
       self.slot_handle.abort_slot(slot_key);
     } else {
+      let token_id = abort_token.id();
       let inbox = self.slot_handle.abort_inbox();
-      let watcher_wake = self.reclaim.wake_clone();
-      if let Ok(handle) = try_spawn_local(async move {
-        abort_token.aborted().await;
-        inbox.borrow_mut().record_external_abort(slot_key);
-        let _ = watcher_wake.try_send(());
-      }) {
-        self.slot_handle.set_abort_watch(slot_key, handle);
+      let attached = inbox.borrow_mut().attach_existing(token_id, slot_key);
+      if !attached {
+        let inbox_cb = Rc::clone(&inbox);
+        let watcher_wake = self.reclaim.wake_clone();
+        let Ok(task) = try_spawn_local(async move {
+          abort_token.aborted().await;
+          inbox_cb.borrow_mut().record_external_abort_group(token_id);
+          let _ = watcher_wake.try_send(());
+        }) else {
+          let _ = self.set.close(key);
+          self.slot_handle.remove(slot_key);
+          return Err(Error::State(
+            "idle abort watch requires an active hio executor",
+          ));
+        };
+        inbox.borrow_mut().insert_watch(token_id, slot_key, task);
       }
+      let wheel_pos = if deadline == 0 {
+        NO_NODE
+      } else {
+        self.wheel.insert(key, deadline, now_ms)
+      };
+      self
+        .slot_handle
+        .bind_key_and_wheel(slot_key, key, wheel_pos);
     }
     self.key_li.push(key);
     self.mark_reclaim_dirty();
+    Ok(())
   }
 
   /// Builds an `IdleSlot` before registration in `set`.
@@ -331,7 +350,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
         self.slot_handle.remove(failed);
         Error::from(err)
       })?;
-    self.finish_park(slot_key, key, deadline, now_ms, abort_token);
+    self.finish_park(slot_key, key, deadline, now_ms, abort_token)?;
     Ok(key)
   }
 

@@ -399,7 +399,6 @@ dependencies = [
  "hio_buf",
  "hio_linux_sys",
  "hio_posix",
- "hio_queue",
  "hio_slab",
  "hio_trait",
  "libc",
