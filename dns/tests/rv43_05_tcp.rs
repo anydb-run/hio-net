@@ -4,7 +4,7 @@
 
 use core::{
   cell::Cell,
-  future::{Future, poll_fn},
+  future::{Future, pending, poll_fn},
   net::{IpAddr, Ipv4Addr, SocketAddr},
   pin::{Pin, pin},
   task::{Context, Poll},
@@ -12,13 +12,13 @@ use core::{
 };
 use std::{rc::Rc, thread};
 
-use dns_wire::{CLASS_IN, Message, QType, RData, ResourceRecord};
+use dns_wire::{CLASS_IN, Message, QType, RCode, RData, ResourceRecord};
 use hio_buf::{LocalBufMut, ReadRentExt, WriteRentExt};
 use hio_dns::{
   AddrQType, DnsQuery, DnsServer, DnsServerCfg, DnsZoneReply, DnsZoneSpi, decode_reply,
   encode_query,
 };
-use hio_exec::{Executor, spawn_blocking, spawn_local, timeout, yield_now};
+use hio_exec::{Executor, sleep, spawn_blocking, spawn_local, timeout, yield_now};
 use hio_mock::{MockDriver, MockSock, MockUnboundSock};
 use hio_net::NetCore;
 use hio_sync::AbortSource;
@@ -597,5 +597,114 @@ fn tcp_server_cross_thread_blocking_zone_wakeup() {
       .expect("serve_tcp must exit cleanly on abort")
       .expect("serve_tcp task must join without panic")
       .expect("serve_tcp exits cleanly");
+  });
+}
+
+struct SelectiveHangZone {
+  entered_hang: Rc<Cell<bool>>,
+}
+
+impl DnsZoneSpi for SelectiveHangZone {
+  type Err = &'static str;
+
+  async fn lookup(&self, req: &DnsQuery<'_>) -> Result<DnsZoneReply, Self::Err> {
+    if req.name_norm == "hang.example" {
+      self.entered_hang.set(true);
+      pending::<()>().await;
+    }
+    Ok(DnsZoneReply::noerror(
+      true,
+      vec![ResourceRecord {
+        name: req.name_norm.to_owned(),
+        rclass: CLASS_IN,
+        ttl: 60,
+        rdata: RData::A([10, 0, 0, 42]),
+      }],
+    ))
+  }
+}
+
+#[test]
+fn tcp_server_hung_zone_times_out_servfail_and_exits_on_stop() {
+  let (exec, core) = setup();
+  exec.block_on(async {
+    let listener = TcpListener::bind(core.clone(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let stop = AbortSource::new();
+    let srv_stop = stop.token();
+    let entered_hang = Rc::new(Cell::new(false));
+    let zone = SelectiveHangZone {
+      entered_hang: Rc::clone(&entered_hang),
+    };
+    let srv_task = spawn_local(async move {
+      DnsServer::serve_tcp(
+        listener,
+        &zone,
+        DnsServerCfg {
+          lookup_timeout: Duration::from_millis(40),
+          tcp_idle_timeout: Duration::from_secs(30),
+          max_tcp_conns: 8,
+          ..DnsServerCfg::default()
+        },
+        &srv_stop,
+      )
+      .await
+    });
+
+    // 1. Stalled lookup times out with SERVFAIL and does not block subsequent normal queries.
+    let mut stream = TcpStream::connect(core.clone(), addr)
+      .await
+      .expect("connect tcp");
+    let fail_wire = timeout(
+      Duration::from_millis(500),
+      send_tcp_dns_query(&mut stream, 0x7101, "hang.example"),
+    )
+    .await
+    .expect("hung zone lookup must time out instead of stalling");
+    let fail_msg = Message::decode(&fail_wire).expect("decode servfail");
+    assert_eq!(fail_msg.header.id, 0x7101);
+    assert_eq!(fail_msg.header.rcode(), Some(RCode::ServFail));
+
+    let ok_wire = timeout(
+      Duration::from_millis(500),
+      send_tcp_dns_query(&mut stream, 0x7102, "ok.example"),
+    )
+    .await
+    .expect("subsequent normal query must succeed");
+    let ok_reply = decode_reply(&ok_wire, 0x7102, "ok.example", AddrQType::A).expect("decode ok");
+    assert_eq!(
+      ok_reply.addr_li.as_slice(),
+      &[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42))]
+    );
+
+    // 2. While another query is actively pending inside zone.lookup, aborting stop exits promptly.
+    entered_hang.set(false);
+    let mut hang_stream = TcpStream::connect(core.clone(), addr)
+      .await
+      .expect("connect hang_stream");
+    let mut wire = LocalBufMut::with_cap(128);
+    let wire_len = encode_query(&mut wire, 0x7103, "hang.example", AddrQType::A).expect("encode");
+    let mut frame = LocalBufMut::with_cap(2 + wire_len);
+    frame.put_slice(&(wire_len as u16).to_be_bytes());
+    frame.put_slice(wire.as_slice());
+    let (wres, _) = hang_stream.write_all(frame.freeze()).await;
+    wres.expect("write hang query");
+
+    for _ in 0..50 {
+      if entered_hang.get() {
+        break;
+      }
+      sleep(Duration::from_millis(1)).await;
+    }
+    assert!(entered_hang.get(), "zone.lookup must have started");
+
+    stop.abort();
+    timeout(Duration::from_millis(200), srv_task)
+      .await
+      .expect("serve_tcp must exit promptly on abort even with pending zone lookup")
+      .expect("serve_tcp task must join without panic")
+      .expect("serve_tcp exits cleanly");
+    drop((stream, hang_stream));
   });
 }

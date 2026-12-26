@@ -24,20 +24,6 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
         out.absorb(self.resume_key(key, false));
       }
     }
-    let scan_abort = !self.wheel.has_due(now_ms)
-      || self
-        .last_abort_scan_ms
-        .is_none_or(|last| now_ms.saturating_sub(last) >= self.sweep_ms());
-    if scan_abort {
-      self.last_abort_scan_ms = Some(now_ms);
-      self.slot_handle.collect_aborted_tokens_into(&mut abort_li);
-      if !abort_li.is_empty() {
-        out.resumed_li.reserve(abort_li.len());
-        for key in abort_li.drain(..) {
-          out.absorb(self.resume_key(key, false));
-        }
-      }
-    }
     self.abort_li = abort_li;
 
     let mut due_li = take(&mut self.due_li);

@@ -36,8 +36,8 @@ mod server;
 pub use cache::{DnsCache, QueryKey};
 pub use client::{ClientQuery, DEFAULT_CLIENT_CACHE_ENTRY, DnsClient, QueryMode};
 pub use codec::{
-  AddrQType, DnsReply, EDNS_FLAG_DO, EDNS_OPT_LEN, MAX_PKT_LEN, MAX_PTR_JUMP, RCODE_NXDOMAIN,
-  TlsaRecord, TlsaReply, TxtReply, decode_reply, decode_tlsa_li, decode_txt_li,
+  AddrQType, DnsReply, EDNS_FLAG_DO, EDNS_OPT_LEN, MAX_CACHE_TTL_SEC, MAX_PKT_LEN, MAX_PTR_JUMP,
+  RCODE_NXDOMAIN, TlsaRecord, TlsaReply, TxtReply, decode_reply, decode_tlsa_li, decode_txt_li,
   encode_dnssec_query, encode_query, encode_txt_query, tlsa_reply_from_msg,
 };
 pub use conf::{

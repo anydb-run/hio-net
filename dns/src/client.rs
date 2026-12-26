@@ -12,19 +12,20 @@
 //! source address, transaction identifier, response flag and exact question
 //! section before returning.
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+};
 use std::{
   mem,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  rc::Rc,
   time::Duration,
 };
 
-use dns_wire::{
-  CLASS_IN, EDNS_UDP_MAX, FLAG_AD, FLAG_RD, HEADER_LEN, Header, Message, QType, Question, RCode,
-  RData, ResourceRecord, normalize_name,
-};
 #[cfg(feature = "tcp")]
-use dns_wire::{decode_tcp_frame_len, encode_tcp_frame};
+use dns_wire::decode_tcp_frame_len;
+use dns_wire::{HEADER_LEN, Header, Message, QType, RCode};
 use fastrand::Rng;
 use hio_buf::LocalBufMut;
 #[cfg(feature = "tcp")]
@@ -33,25 +34,25 @@ use hio_exec::{timeout, try_now_ns};
 use hio_net::NetCore;
 #[cfg(feature = "tcp")]
 use hio_tcp::TcpStream;
+use hio_trait::UdpDriver;
 #[cfg(feature = "tcp")]
 use hio_trait::{IoResult, TcpDriver};
-use hio_trait::{NS_PER_SEC, UdpDriver};
 use hio_udp::UdpSock;
-use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  codec::{EDNS_FLAG_DO, TlsaReply, full_rcode, tlsa_reply_from_msg},
+  cache::{JoinRole, Singleflight, SingleflightGuard, TtlLruMap, WaitOutcome},
+  codec::{
+    MAX_PKT_LEN, TlsaReply, encode_query_raw, full_rcode, msg_cache_ttl, tlsa_reply_from_msg,
+    txid_rng_seed, validate_msg_question,
+  },
+  conf::normalize_name_into,
   error::{DnsError, Result},
 };
 
 /// Default number of cached responses kept by [`DnsClient`].
 pub const DEFAULT_CLIENT_CACHE_ENTRY: usize = 256;
-/// Fixed mixing constant of the transaction identifier seed.
-const SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
-/// First multiplier of the SplitMix64 finalizer.
-const MIX_A: u64 = 0xBF58_476D_1CE4_E5B9;
-/// Second multiplier of the SplitMix64 finalizer.
-const MIX_B: u64 = 0x94D0_49BB_1331_11EB;
+/// Maximum retries when an in-flight leader is cancelled before answering.
+const ABANDON_RETRY_MAX: u8 = 2;
 
 /// Caching policy for a single [`DnsClient`] lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,69 +104,26 @@ impl ClientQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientCacheKey {
   server: SocketAddr,
-  name: String,
+  name: Rc<str>,
   qtype: u16,
   dnssec: bool,
 }
 
-/// Cached DNS message paired with its monotonic expiry timestamp.
-struct ClientCacheEntry {
-  msg: Message,
-  expire_ns: u64,
+/// Transport mode separating coalesced in-flight lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ClientTransport {
+  Udp,
+  #[cfg(feature = "tcp")]
+  UdpWithTcpFallback,
+  #[cfg(feature = "tcp")]
+  Tcp,
 }
 
-/// Per-core bounded TTL cache for direct DNS messages.
-struct ClientCache {
-  entry_map: HashMap<ClientCacheKey, ClientCacheEntry>,
-  max_entry: usize,
-}
-
-impl ClientCache {
-  fn new(max_entry: usize) -> Self {
-    Self {
-      entry_map: HashMap::new(),
-      max_entry,
-    }
-  }
-
-  fn get(&mut self, key: &ClientCacheKey, now_ns: u64) -> Option<Message> {
-    let expired = self
-      .entry_map
-      .get(key)
-      .is_some_and(|entry| entry.expire_ns <= now_ns);
-    if expired {
-      self.entry_map.remove(key);
-      return None;
-    }
-    self.entry_map.get(key).map(|entry| entry.msg.clone())
-  }
-
-  fn insert(&mut self, key: ClientCacheKey, msg: Message, ttl_sec: u32, now_ns: u64) {
-    if self.max_entry == 0 || ttl_sec == 0 {
-      return;
-    }
-    let expire_ns = now_ns.saturating_add(u64::from(ttl_sec).saturating_mul(NS_PER_SEC));
-    if !self.entry_map.contains_key(&key) && self.entry_map.len() >= self.max_entry {
-      self.entry_map.retain(|_, entry| entry.expire_ns > now_ns);
-      if self.entry_map.len() >= self.max_entry
-        && let Some(evict_key) = self.entry_map.keys().next().cloned()
-      {
-        self.entry_map.remove(&evict_key);
-      }
-    }
-    self
-      .entry_map
-      .insert(key, ClientCacheEntry { msg, expire_ns });
-  }
-}
-
-/// Mixes a clock reading with SplitMix64 to seed the transaction identifier generator.
-#[inline]
-fn seed_state(val: u64) -> u64 {
-  let mut z = val.wrapping_add(SEED_FALLBACK);
-  z = (z ^ (z >> 30)).wrapping_mul(MIX_A);
-  z = (z ^ (z >> 27)).wrapping_mul(MIX_B);
-  z ^ (z >> 31)
+/// Singleflight key combining cache identity and transport leg.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClientInflightKey {
+  key: ClientCacheKey,
+  transport: ClientTransport,
 }
 
 /// Current monotonic reading in nanoseconds when an executor context is active.
@@ -174,86 +132,12 @@ fn clock_now_ns() -> Option<u64> {
   try_now_ns().ok()
 }
 
-/// Extracts the cacheable TTL from a validated reply message.
-fn reply_ttl_sec(msg: &Message) -> u32 {
-  let Ok(rcode) = full_rcode(msg) else {
-    return 0;
-  };
-  if (rcode != u16::from(RCode::NoError.code()) && rcode != u16::from(RCode::NxDomain.code()))
-    || msg.header.is_tc()
-  {
-    return 0;
+/// Checks a truncated UDP reply's extended RCODE before treating it as `TC=1`.
+fn ensure_valid_truncated(msg: &Message) -> Result<()> {
+  let rcode = full_rcode(msg)?;
+  if rcode != u16::from(RCode::NoError.code()) && rcode != u16::from(RCode::NxDomain.code()) {
+    return Err(DnsError::ServerFail);
   }
-  let mut min_ttl = u32::MAX;
-  let mut seen = false;
-  for rr in &msg.answer_li {
-    if rr.rtype() != QType::Opt.code() {
-      seen = true;
-      min_ttl = min_ttl.min(rr.ttl);
-    }
-  }
-  if seen {
-    return min_ttl;
-  }
-  // RFC 2308 negative TTL derived from the authority SOA when present.
-  let mut neg_ttl = u32::MAX;
-  let mut soa_seen = false;
-  for rr in &msg.authority_li {
-    if rr.rclass == CLASS_IN
-      && let RData::Soa { minimum, .. } = rr.rdata
-    {
-      soa_seen = true;
-      neg_ttl = neg_ttl.min(rr.ttl.min(minimum));
-    }
-  }
-  if soa_seen { neg_ttl } else { 0 }
-}
-
-/// Builds a wire-encoded recursive query with EDNS0 `OPT` advertising [`EDNS_UDP_MAX`].
-fn build_query_wire(id: u16, norm_name: &str, qtype: QType, dnssec: bool) -> Result<Vec<u8>> {
-  let flags = if dnssec { FLAG_RD | FLAG_AD } else { FLAG_RD };
-  let ext_rcode_flags = if dnssec { EDNS_FLAG_DO } else { 0 };
-  let msg = Message {
-    header: Header {
-      id,
-      flags,
-      qdcount: 1,
-      ancount: 0,
-      nscount: 0,
-      arcount: 1,
-    },
-    question_li: vec![Question {
-      name: norm_name.to_owned(),
-      qtype: qtype.code(),
-      qclass: CLASS_IN,
-    }],
-    answer_li: Vec::new(),
-    authority_li: Vec::new(),
-    additional_li: vec![ResourceRecord::opt(
-      EDNS_UDP_MAX,
-      ext_rcode_flags,
-      Vec::new(),
-    )],
-  };
-  msg.encode().map_err(|_| DnsError::InvalidName)
-}
-
-/// Validates that a decoded message matches the issued transaction and question.
-fn validate_reply(msg: &Message, expected_id: u16, norm_name: &str, qtype: QType) -> Result<()> {
-  if msg.header.id != expected_id || !msg.header.is_response() {
-    return Err(DnsError::MalformedPkt);
-  }
-  if msg.question_li.len() != 1 {
-    return Err(DnsError::MalformedPkt);
-  }
-  let question = &msg.question_li[0];
-  if !question.name.eq_ignore_ascii_case(norm_name)
-    || question.qtype != qtype.code()
-    || question.qclass != CLASS_IN
-  {
-    return Err(DnsError::MalformedPkt);
-  }
-  let _ = full_rcode(msg)?;
   Ok(())
 }
 
@@ -261,7 +145,8 @@ fn validate_reply(msg: &Message, expected_id: u16, norm_name: &str, qtype: QType
 pub struct DnsClient<D: UdpDriver> {
   core: NetCore<D>,
   timeout: Duration,
-  cache: RefCell<ClientCache>,
+  cache: RefCell<TtlLruMap<ClientCacheKey, Rc<Message>>>,
+  inflight: Singleflight<ClientInflightKey, Rc<Message>>,
   rng: RefCell<Rng>,
   seq: Cell<u16>,
 }
@@ -269,11 +154,12 @@ pub struct DnsClient<D: UdpDriver> {
 impl<D: UdpDriver> DnsClient<D> {
   /// Creates a direct DNS client bound to `core` with per-attempt `timeout`.
   pub fn new(core: NetCore<D>, timeout: Duration) -> Self {
-    let seed = seed_state(clock_now_ns().unwrap_or(0));
+    let seed = txid_rng_seed(clock_now_ns().unwrap_or_default());
     Self {
       core,
       timeout,
-      cache: RefCell::new(ClientCache::new(DEFAULT_CLIENT_CACHE_ENTRY)),
+      cache: RefCell::new(TtlLruMap::new(DEFAULT_CLIENT_CACHE_ENTRY)),
+      inflight: Singleflight::new(),
       rng: RefCell::new(Rng::with_seed(seed)),
       seq: Cell::new(0),
     }
@@ -282,21 +168,26 @@ impl<D: UdpDriver> DnsClient<D> {
   /// Replaces the bounded response cache capacity.
   #[inline]
   pub fn with_cache_cap(self, max_entry: usize) -> Self {
-    self.cache.borrow_mut().max_entry = max_entry;
+    self.cache.borrow_mut().set_max_entry(max_entry);
     self
   }
 
   /// Drops all cached responses.
   #[inline]
   pub fn clear_cache(&self) {
-    self.cache.borrow_mut().entry_map.clear();
+    self.cache.borrow_mut().clear();
   }
 
   /// Sends a query described by `req`.
   #[cfg(not(feature = "tcp"))]
   pub async fn query(&self, req: &ClientQuery) -> Result<Message> {
+    let server = req.server;
+    let qtype = req.qtype;
+    let dnssec = req.dnssec;
     self
-      .query_udp_with(req.server, &req.name, req.qtype, req.mode, req.dnssec)
+      .execute_query(req, ClientTransport::Udp, |name| async move {
+        self.query_udp_checked(server, &name, qtype, dnssec).await
+      })
       .await
   }
 
@@ -333,43 +224,14 @@ impl<D: UdpDriver> DnsClient<D> {
     qtype: QType,
     mode: QueryMode,
   ) -> Result<Message> {
-    self.query_udp_with(server, name, qtype, mode, false).await
-  }
-
-  /// Executes a UDP-only query with an explicit DNSSEC request policy.
-  async fn query_udp_with(
-    &self,
-    server: SocketAddr,
-    name: &str,
-    qtype: QType,
-    mode: QueryMode,
-    dnssec: bool,
-  ) -> Result<Message> {
-    let norm_name = normalize_name(name).map_err(|_| DnsError::InvalidName)?;
-    let key = ClientCacheKey {
-      server,
-      name: norm_name.clone(),
-      qtype: qtype.code(),
-      dnssec,
-    };
-    if mode == QueryMode::Cached
-      && let Some(now_ns) = clock_now_ns()
-      && let Some(cached) = self.cache.borrow_mut().get(&key, now_ns)
-    {
-      return Ok(cached);
-    }
-    let msg = self
-      .query_udp_once(server, &norm_name, qtype, dnssec)
-      .await?;
-    if msg.header.is_tc() {
-      let rcode = full_rcode(&msg)?;
-      if rcode != u16::from(RCode::NoError.code()) && rcode != u16::from(RCode::NxDomain.code()) {
-        return Err(DnsError::ServerFail);
-      }
-      return Err(DnsError::Truncated);
-    }
-    self.maybe_store(&key, &msg, mode);
-    Ok(msg)
+    let req = ClientQuery::new(server, name, qtype, mode);
+    self
+      .execute_query(&req, ClientTransport::Udp, |norm_name| async move {
+        self
+          .query_udp_checked(server, &norm_name, qtype, false)
+          .await
+      })
+      .await
   }
 
   /// Queries `server` for `(name, qtype)` over UDP when TCP support is disabled.
@@ -389,20 +251,93 @@ impl<D: UdpDriver> DnsClient<D> {
     self.query_udp_at(server, name, qtype, mode).await
   }
 
-  /// Stores `msg` in the cache when `mode` permits and the TTL is positive.
-  fn maybe_store(&self, key: &ClientCacheKey, msg: &Message, mode: QueryMode) {
-    if mode != QueryMode::Cached {
-      return;
+  /// Runs a query through cache lookup, singleflight coalescing and cache storage.
+  async fn execute_query<F, Fut>(
+    &self,
+    spec: &ClientQuery,
+    transport: ClientTransport,
+    run: F,
+  ) -> Result<Message>
+  where
+    F: Fn(Rc<str>) -> Fut,
+    Fut: Future<Output = Result<Message>>,
+  {
+    let norm = normalize_name_into(&spec.name).ok_or(DnsError::InvalidName)?;
+    let norm_name: Rc<str> = Rc::from(norm.name.as_ref());
+    if spec.mode == QueryMode::DirectNoCache {
+      return run(norm_name).await;
     }
-    let ttl_sec = reply_ttl_sec(msg);
-    if ttl_sec > 0
-      && let Some(now_ns) = clock_now_ns()
-    {
-      self
-        .cache
-        .borrow_mut()
-        .insert(key.clone(), msg.clone(), ttl_sec, now_ns);
+    let key = ClientCacheKey {
+      server: spec.server,
+      name: Rc::clone(&norm_name),
+      qtype: spec.qtype.code(),
+      dnssec: spec.dnssec,
+    };
+    let mut abandon_cnt = 0u8;
+    loop {
+      if let Some(now_ns) = clock_now_ns()
+        && let Some(cached) = self.cache.borrow_mut().get(&key, now_ns)
+      {
+        return Ok(cached.as_ref().clone());
+      }
+      let inflight_key = ClientInflightKey {
+        key: key.clone(),
+        transport,
+      };
+      match self.inflight.join(inflight_key.clone()) {
+        JoinRole::Wait(state) => match state.wait_raw().await {
+          WaitOutcome::Done(out) => return out.map(|msg| msg.as_ref().clone()),
+          WaitOutcome::Abandoned => {
+            abandon_cnt += 1;
+            if abandon_cnt > ABANDON_RETRY_MAX {
+              return Err(DnsError::Timeout);
+            }
+          }
+        },
+        JoinRole::Lead(state) => {
+          let guard = SingleflightGuard::new(&self.inflight, inflight_key, &state);
+          let out = match run(Rc::clone(&norm_name)).await {
+            Ok(msg) => {
+              let ttl_sec = msg_cache_ttl(&msg);
+              let rc_msg = Rc::new(msg);
+              if ttl_sec > 0
+                && let Some(now_ns) = clock_now_ns()
+              {
+                self
+                  .cache
+                  .borrow_mut()
+                  .insert(key.clone(), Rc::clone(&rc_msg), ttl_sec, now_ns);
+              }
+              Ok(rc_msg)
+            }
+            Err(err) => Err(err),
+          };
+          guard.publish(out.clone());
+          return out.map(|rc_msg| match Rc::try_unwrap(rc_msg) {
+            Ok(msg) => msg,
+            Err(rc) => rc.as_ref().clone(),
+          });
+        }
+      }
     }
+  }
+
+  /// Executes one UDP-only query and rejects truncated responses.
+  async fn query_udp_checked(
+    &self,
+    server: SocketAddr,
+    norm_name: &str,
+    qtype: QType,
+    dnssec: bool,
+  ) -> Result<Message> {
+    let msg = self
+      .query_udp_once(server, norm_name, qtype, dnssec)
+      .await?;
+    if msg.header.is_tc() {
+      ensure_valid_truncated(&msg)?;
+      return Err(DnsError::Truncated);
+    }
+    Ok(msg)
   }
 
   /// Executes one EDNS0 UDP exchange against `server`.
@@ -414,16 +349,15 @@ impl<D: UdpDriver> DnsClient<D> {
     dnssec: bool,
   ) -> Result<Message> {
     let id = self.next_id();
-    let wire = build_query_wire(id, norm_name, qtype, dnssec)?;
+    let mut tx = LocalBufMut::with_cap(MAX_PKT_LEN);
+    encode_query_raw(&mut tx, id, norm_name, qtype.code(), dnssec)?;
+    let pkt = tx.freeze();
     let wildcard = match server {
       SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
       SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     let sock = UdpSock::bind(self.core.clone(), SocketAddr::new(wildcard, 0))?;
-    let mut tx = LocalBufMut::with_cap(wire.len());
-    tx.put_slice(&wire);
-    let pkt = tx.freeze();
-    let mut rx = LocalBufMut::with_cap(EDNS_UDP_MAX as usize);
+    let mut rx = LocalBufMut::with_cap(MAX_PKT_LEN);
     let exchange = async {
       let (res, _back) = sock.send_to(pkt, server).await;
       res?;
@@ -432,8 +366,8 @@ impl<D: UdpDriver> DnsClient<D> {
         let (res, back) = sock.recv_from(mem::take(&mut rx)).await;
         rx = back;
         let (n, src) = res?;
-        // Ignore datagrams from any source other than the queried server or
-        // carrying a mismatched transaction ID or query flag.
+        // Drop datagrams from other sources, mismatched TXIDs, malformed wire bytes,
+        // or mismatched questions so a single stray/spoofed packet never aborts the wait.
         if src != server || n < HEADER_LEN {
           continue;
         }
@@ -444,8 +378,13 @@ impl<D: UdpDriver> DnsClient<D> {
         if header.id != id || !header.is_response() {
           continue;
         }
-        let msg = Message::decode(raw).map_err(|_| DnsError::MalformedPkt)?;
-        validate_reply(&msg, id, norm_name, qtype)?;
+        let Ok(msg) = Message::decode(raw) else {
+          continue;
+        };
+        if validate_msg_question(&msg, id, norm_name, qtype.code()).is_err() {
+          continue;
+        }
+        let _ = full_rcode(&msg)?;
         return Ok(msg);
       }
     };
@@ -471,8 +410,23 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
   ///
   /// Propagates the errors of [`Self::query_at`].
   pub async fn query(&self, req: &ClientQuery) -> Result<Message> {
+    let server = req.server;
+    let qtype = req.qtype;
+    let dnssec = req.dnssec;
     self
-      .query_with(req.server, &req.name, req.qtype, req.mode, req.dnssec)
+      .execute_query(
+        req,
+        ClientTransport::UdpWithTcpFallback,
+        |name| async move {
+          let udp_msg = self.query_udp_once(server, &name, qtype, dnssec).await?;
+          if udp_msg.header.is_tc() {
+            ensure_valid_truncated(&udp_msg)?;
+            self.query_tcp_once(server, &name, qtype, dnssec).await
+          } else {
+            Ok(udp_msg)
+          }
+        },
+      )
       .await
   }
 
@@ -510,47 +464,8 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
     qtype: QType,
     mode: QueryMode,
   ) -> Result<Message> {
-    self.query_with(server, name, qtype, mode, false).await
-  }
-
-  /// Executes a UDP-with-TCP-fallback query with an explicit DNSSEC request policy.
-  async fn query_with(
-    &self,
-    server: SocketAddr,
-    name: &str,
-    qtype: QType,
-    mode: QueryMode,
-    dnssec: bool,
-  ) -> Result<Message> {
-    let norm_name = normalize_name(name).map_err(|_| DnsError::InvalidName)?;
-    let key = ClientCacheKey {
-      server,
-      name: norm_name.clone(),
-      qtype: qtype.code(),
-      dnssec,
-    };
-    if mode == QueryMode::Cached
-      && let Some(now_ns) = clock_now_ns()
-      && let Some(cached) = self.cache.borrow_mut().get(&key, now_ns)
-    {
-      return Ok(cached);
-    }
-    let udp_msg = self
-      .query_udp_once(server, &norm_name, qtype, dnssec)
-      .await?;
-    let msg = if udp_msg.header.is_tc() {
-      let rcode = full_rcode(&udp_msg)?;
-      if rcode != u16::from(RCode::NoError.code()) && rcode != u16::from(RCode::NxDomain.code()) {
-        return Err(DnsError::ServerFail);
-      }
-      self
-        .query_tcp_once(server, &norm_name, qtype, dnssec)
-        .await?
-    } else {
-      udp_msg
-    };
-    self.maybe_store(&key, &msg, mode);
-    Ok(msg)
+    let req = ClientQuery::new(server, name, qtype, mode);
+    self.query(&req).await
   }
 
   /// Queries `server` directly over two-byte length-prefixed TCP framing.
@@ -566,24 +481,42 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
     qtype: QType,
     mode: QueryMode,
   ) -> Result<Message> {
-    let norm_name = normalize_name(name).map_err(|_| DnsError::InvalidName)?;
-    let key = ClientCacheKey {
-      server,
-      name: norm_name.clone(),
-      qtype: qtype.code(),
-      dnssec: false,
-    };
-    if mode == QueryMode::Cached
-      && let Some(now_ns) = clock_now_ns()
-      && let Some(cached) = self.cache.borrow_mut().get(&key, now_ns)
-    {
-      return Ok(cached);
-    }
-    let msg = self
-      .query_tcp_once(server, &norm_name, qtype, false)
-      .await?;
-    self.maybe_store(&key, &msg, mode);
-    Ok(msg)
+    self.query_tcp_with(server, name, qtype, mode, false).await
+  }
+
+  /// Queries `server` directly over TCP with an explicit DNSSEC request policy.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`DnsError::InvalidName`], [`DnsError::MalformedPkt`],
+  /// [`DnsError::Timeout`] or [`DnsError::Io`].
+  pub async fn query_tcp_with(
+    &self,
+    server: SocketAddr,
+    name: &str,
+    qtype: QType,
+    mode: QueryMode,
+    dnssec: bool,
+  ) -> Result<Message> {
+    let req = ClientQuery::new(server, name, qtype, mode).with_dnssec(dnssec);
+    self.query_tcp(&req).await
+  }
+
+  /// Sends a query described by `req` directly over two-byte length-prefixed TCP framing.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`DnsError::InvalidName`], [`DnsError::MalformedPkt`],
+  /// [`DnsError::Timeout`] or [`DnsError::Io`].
+  pub async fn query_tcp(&self, req: &ClientQuery) -> Result<Message> {
+    let server = req.server;
+    let qtype = req.qtype;
+    let dnssec = req.dnssec;
+    self
+      .execute_query(req, ClientTransport::Tcp, |name| async move {
+        self.query_tcp_once(server, &name, qtype, dnssec).await
+      })
+      .await
   }
 
   /// Executes one length-prefixed TCP DNS exchange against `server`.
@@ -595,11 +528,12 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
     dnssec: bool,
   ) -> Result<Message> {
     let id = self.next_id();
-    let wire = build_query_wire(id, norm_name, qtype, dnssec)?;
-    let framed = encode_tcp_frame(&wire).map_err(|_| DnsError::InvalidName)?;
-    let mut tx = LocalBufMut::with_cap(framed.len());
-    tx.put_slice(&framed);
-    let tx_buf = tx.freeze();
+    let mut frame = LocalBufMut::with_cap(MAX_PKT_LEN + 2);
+    frame.put_slice(&[0u8; 2]);
+    let len = encode_query_raw(&mut frame, id, norm_name, qtype.code(), dnssec)?;
+    let pkt_len = u16::try_from(len).map_err(|_| DnsError::InvalidName)?;
+    frame.as_mut_slice()[..2].copy_from_slice(&pkt_len.to_be_bytes());
+    let tx_buf = frame.freeze();
     let exchange = async {
       let mut stream = TcpStream::connect(self.core.clone(), server).await?;
       stream.write_all(tx_buf).await.0?;
@@ -616,7 +550,8 @@ impl<D: UdpDriver + TcpDriver> DnsClient<D> {
     };
     let msg =
       Message::decode(&body_buf.as_slice()[..msg_len]).map_err(|_| DnsError::MalformedPkt)?;
-    validate_reply(&msg, id, norm_name, qtype)?;
+    validate_msg_question(&msg, id, norm_name, qtype.code())?;
+    let _ = full_rcode(&msg)?;
     Ok(msg)
   }
 }

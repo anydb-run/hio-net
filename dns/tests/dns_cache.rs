@@ -19,10 +19,11 @@ use common::{
   QNAME, TEST_ADDR, TEST_TTL, addr_list, bind_udp, open_sock, push_question, reply_flag, reply_pkt,
   resolver_at, setup, spawn_udp_server,
 };
+use dns_wire::{CLASS_IN, Header, Message, QType, Question, RCode, RData, ResourceRecord};
 use hio_buf::{LocalBuf, LocalBufMut};
 use hio_dns::{
-  AddrQType, DnsCache, DnsCfg, DnsError, EDNS_OPT_LEN, MAX_PKT_LEN, QueryKey, Resolver,
-  decode_reply, encode_query, parse_host_file,
+  AddrQType, DnsCache, DnsCfg, DnsError, EDNS_OPT_LEN, MAX_CACHE_TTL_SEC, MAX_PKT_LEN, QueryKey,
+  Resolver, decode_reply, encode_query, parse_host_file,
 };
 use hio_exec::{sleep, spawn_local, yield_now};
 use hio_mock::{MockDriver, MockSock};
@@ -774,4 +775,125 @@ fn dns_error_preserves_message_in_std_io() {
   let err = io::Error::from(DnsError::Timeout);
   assert_eq!(err.kind(), io::ErrorKind::TimedOut);
   assert!(err.to_string().contains("DNS query timed out"), "{err}");
+}
+
+#[test]
+fn resolver_ttl_capped_at_max_cache_ttl_sec() {
+  let (driver, exec, core) = setup();
+  let (sock, nameserver) = bind_udp(&core, SocketAddr::from(([127, 0, 0, 1], 0)));
+  let cnt = Rc::new(Cell::new(0));
+  let _server = spawn_udp_server(&exec, Rc::clone(&driver), sock, Rc::clone(&cnt), |raw| {
+    let req = Message::decode(raw).ok()?;
+    let q = req.question_li.first()?.clone();
+    let mut header = Header {
+      id: req.header.id,
+      qdcount: 1,
+      ..Header::default()
+    };
+    header.set_response(true);
+    header.set_rd(true);
+    let mut msg = Message {
+      header,
+      question_li: vec![q.clone()],
+      ..Message::default()
+    };
+    if q.name.eq_ignore_ascii_case("neg.example") {
+      msg.header.set_rcode(RCode::NxDomain);
+      msg.authority_li = vec![ResourceRecord {
+        name: "example".to_owned(),
+        rclass: CLASS_IN,
+        ttl: u32::MAX,
+        rdata: RData::Soa {
+          mname: "ns1.example".to_owned(),
+          rname: "hostmaster.example".to_owned(),
+          serial: 1,
+          refresh: 3600,
+          retry: 600,
+          expire: 86400,
+          minimum: u32::MAX,
+        },
+      }];
+    } else {
+      msg.answer_li = vec![ResourceRecord {
+        name: q.name,
+        rclass: CLASS_IN,
+        ttl: u32::MAX,
+        rdata: RData::A(TEST_ADDR.octets()),
+      }];
+    }
+    msg.encode().ok()
+  });
+
+  let resolver = resolver_at(&core, &driver, nameserver, 8);
+  exec.block_on(async {
+    let out = resolver
+      .resolve("pos.example", AddrQType::A)
+      .await
+      .expect("positive lookup");
+    assert_eq!(out, addr_list(&[IpAddr::V4(TEST_ADDR)]));
+    assert!(matches!(
+      resolver.resolve("neg.example", AddrQType::A).await,
+      Err(DnsError::NxDomain)
+    ));
+    assert_eq!(cnt.get(), 2);
+  });
+
+  // Within MAX_CACHE_TTL_SEC both positive and negative entries stay cached.
+  driver.advance_clock(Duration::from_secs(u64::from(MAX_CACHE_TTL_SEC) - 2));
+  exec.block_on(async {
+    assert_eq!(
+      resolver
+        .resolve("pos.example", AddrQType::A)
+        .await
+        .expect("cached positive"),
+      addr_list(&[IpAddr::V4(TEST_ADDR)])
+    );
+    assert!(matches!(
+      resolver.resolve("neg.example", AddrQType::A).await,
+      Err(DnsError::NxDomain)
+    ));
+    assert_eq!(cnt.get(), 2);
+  });
+
+  // Advancing past MAX_CACHE_TTL_SEC expires both even though wire TTL was u32::MAX.
+  driver.advance_clock(Duration::from_secs(3));
+  exec.block_on(async {
+    assert_eq!(
+      resolver
+        .resolve("pos.example", AddrQType::A)
+        .await
+        .expect("re-queried positive"),
+      addr_list(&[IpAddr::V4(TEST_ADDR)])
+    );
+    assert!(matches!(
+      resolver.resolve("neg.example", AddrQType::A).await,
+      Err(DnsError::NxDomain)
+    ));
+    assert_eq!(cnt.get(), 4);
+  });
+
+  // Also verify decode_reply exposes capped min_ttl / neg_ttl directly.
+  let mut req = Message {
+    header: Header {
+      id: 0x4242,
+      qdcount: 1,
+      ..Header::default()
+    },
+    question_li: vec![Question {
+      name: "cap.example".to_owned(),
+      qtype: QType::A.code(),
+      qclass: CLASS_IN,
+    }],
+    ..Message::default()
+  };
+  req.header.set_response(true);
+  req.answer_li = vec![ResourceRecord {
+    name: "cap.example".to_owned(),
+    rclass: CLASS_IN,
+    ttl: u32::MAX,
+    rdata: RData::A(TEST_ADDR.octets()),
+  }];
+  let wire = req.encode().expect("encode");
+  let decoded = decode_reply(&wire, 0x4242, "cap.example", AddrQType::A).expect("decode");
+  assert_eq!(decoded.min_ttl, MAX_CACHE_TTL_SEC);
 }

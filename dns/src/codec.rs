@@ -6,6 +6,7 @@
 //! return immediately, and delegates full message, name-compression and RDATA
 //! decoding to [`Message::decode`].
 
+use core::hash::BuildHasher;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use dns_wire::{
@@ -14,6 +15,7 @@ use dns_wire::{
   MAX_PTR_JUMP as WIRE_MAX_PTR_JUMP, Message, QType, RCode, RData,
 };
 use hio_buf::LocalBufMut;
+use ihash::IBuildHasher;
 
 use crate::{
   AddrList,
@@ -38,10 +40,32 @@ pub(crate) const MAX_LABEL_LEN: usize = WIRE_MAX_LABEL_LEN;
 pub(crate) const MAX_NAME_LEN: usize = WIRE_MAX_NAME_LEN;
 /// Maximum compression-pointer hops accepted while reading one name.
 pub const MAX_PTR_JUMP: u16 = WIRE_MAX_PTR_JUMP as u16;
+/// Upper bound enforced on cached positive and negative DNS record TTLs (24 hours).
+pub const MAX_CACHE_TTL_SEC: u32 = 86_400;
 /// Response code meaning the queried domain does not exist.
 pub const RCODE_NXDOMAIN: u8 = RCode::NxDomain.code();
 /// Bytes a question adds after its final name octet: root, type and class.
 const QTAIL_LEN: usize = 5;
+/// Fixed mixing constant of the transaction identifier seed.
+const SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
+/// First multiplier of the SplitMix64 finalizer.
+const MIX_A: u64 = 0xBF58_476D_1CE4_E5B9;
+/// Second multiplier of the SplitMix64 finalizer.
+const MIX_B: u64 = 0x94D0_49BB_1331_11EB;
+
+/// Builds a high-entropy PRNG seed for DNS transaction identifiers.
+///
+/// Mixes process/thread random entropy from [`IBuildHasher`] with the supplied
+/// monotonic clock reading and a SplitMix64 finalizer so callers outside an
+/// executor context never collapse to a fixed constant seed.
+#[inline]
+pub(crate) fn txid_rng_seed(clock_ns: u64) -> u64 {
+  let entropy = IBuildHasher::new().hash_one(clock_ns);
+  let mut z = entropy.wrapping_add(SEED_FALLBACK);
+  z = (z ^ (z >> 30)).wrapping_mul(MIX_A);
+  z = (z ^ (z >> 27)).wrapping_mul(MIX_B);
+  z ^ (z >> 31)
+}
 
 /// Address record type a resolver may ask for.
 ///
@@ -232,14 +256,17 @@ pub fn encode_dnssec_query(
 }
 
 /// Encodes one DNS query packet for an explicit numeric `QTYPE` into `buf`.
-fn encode_query_raw(
+pub(crate) fn encode_query_raw(
   buf: &mut LocalBufMut,
   id: u16,
   host: &str,
   qtype_code: u16,
   dnssec: bool,
 ) -> Result<usize> {
-  let name = host.strip_suffix('.').unwrap_or(host);
+  let name = match host.strip_suffix('.') {
+    Some(stripped) => stripped,
+    None => host,
+  };
   // The validated wire form fits the advertised datagram.
   const _: () = assert!(
     HEADER_LEN + MAX_NAME_LEN + QTAIL_LEN + EDNS_OPT_LEN <= MAX_PKT_LEN,
@@ -293,9 +320,11 @@ struct ReplyHead {
   ad: bool,
   /// Reply code of the header.
   rcode: u8,
-  /// Smallest TTL of the answer records.
+  /// Whether the answer section carried at least one non-OPT record.
+  answer_seen: bool,
+  /// Smallest TTL of the answer records, capped at [`MAX_CACHE_TTL_SEC`].
   min_ttl: u32,
-  /// RFC 2308 negative TTL from the authority SOA, when present.
+  /// RFC 2308 negative TTL from the authority SOA, capped at [`MAX_CACHE_TTL_SEC`].
   neg_ttl: Option<u32>,
 }
 
@@ -324,6 +353,51 @@ pub(crate) fn full_rcode(msg: &Message) -> Result<u16> {
   Ok((ext_rcode << 4) | u16::from(msg.header.rcode_raw()))
 }
 
+/// Validates that a decoded message matches the issued transaction and question.
+pub(crate) fn validate_msg_question(
+  msg: &Message,
+  expected_id: u16,
+  expected_name: &str,
+  qtype_code: u16,
+) -> Result<()> {
+  if msg.header.id != expected_id || !msg.header.is_response() {
+    return Err(DnsError::MalformedPkt);
+  }
+  // A reply carries exactly the question that was asked. Any other count can
+  // only come from a stale or forged datagram, whose answers must never reach
+  // the cache.
+  if msg.question_li.len() != 1 {
+    return Err(DnsError::MalformedPkt);
+  }
+  let question = &msg.question_li[0];
+  let expected_norm = match expected_name.strip_suffix('.') {
+    Some(stripped) => stripped,
+    None => expected_name,
+  };
+  if !question.name.eq_ignore_ascii_case(expected_norm)
+    || question.qtype != qtype_code
+    || question.qclass != CLASS_IN
+  {
+    return Err(DnsError::MalformedPkt);
+  }
+  Ok(())
+}
+
+/// Extracts the cacheable TTL from a validated reply message, capped at [`MAX_CACHE_TTL_SEC`].
+pub(crate) fn msg_cache_ttl(msg: &Message) -> u32 {
+  let Ok(head) = extract_msg_answers(msg, 0, |_| Ok(())) else {
+    return 0;
+  };
+  if head.truncated {
+    return 0;
+  }
+  if head.answer_seen {
+    head.min_ttl
+  } else {
+    head.neg_ttl.unwrap_or_default()
+  }
+}
+
 /// Shared answer/authority record extractor over an already-decoded [`Message`].
 fn extract_msg_answers(
   msg: &Message,
@@ -340,30 +414,31 @@ fn extract_msg_answers(
       truncated: true,
       ad: msg.header.is_ad(),
       rcode,
+      answer_seen: false,
       min_ttl: 0,
       neg_ttl: None,
     });
   }
-  let mut min_ttl = u32::MAX;
+  let mut min_ttl = MAX_CACHE_TTL_SEC;
   let mut answer_seen = false;
   for rr in &msg.answer_li {
     let rtype = rr.rtype();
     if rtype != QType::Opt.code() {
       answer_seen = true;
-      min_ttl = min_ttl.min(rr.ttl);
+      min_ttl = min_ttl.min(rr.ttl.min(MAX_CACHE_TTL_SEC));
     }
     if rr.rclass == CLASS_IN && rtype == qtype_code {
       on_record(&rr.rdata)?;
     }
   }
   // RFC 2308 section 5: the authority SOA bounds how long a negative answer is
-  // cached, at the smaller of the record TTL and the SOA MINIMUM field.
+  // cached, at the smaller of the record TTL, SOA MINIMUM, and MAX_CACHE_TTL_SEC.
   let mut neg_ttl = None;
   for rr in &msg.authority_li {
     if rr.rclass == CLASS_IN
       && let RData::Soa { minimum, .. } = rr.rdata
     {
-      let ttl = rr.ttl.min(minimum);
+      let ttl = rr.ttl.min(minimum).min(MAX_CACHE_TTL_SEC);
       neg_ttl = Some(neg_ttl.map_or(ttl, |cur: u32| cur.min(ttl)));
     }
   }
@@ -371,6 +446,7 @@ fn extract_msg_answers(
     truncated: false,
     ad: msg.header.is_ad(),
     rcode,
+    answer_seen,
     min_ttl: if answer_seen { min_ttl } else { 0 },
     neg_ttl,
   })
@@ -405,25 +481,13 @@ fn parse_header_answer(
       truncated: true,
       ad: header.is_ad(),
       rcode,
+      answer_seen: false,
       min_ttl: 0,
       neg_ttl: None,
     });
   }
   let msg = Message::decode(pkt).map_err(|_| DnsError::MalformedPkt)?;
-  // A reply carries exactly the question that was asked. Any other count can
-  // only come from a stale or forged datagram, whose answers must never reach
-  // the cache.
-  if msg.question_li.len() != 1 {
-    return Err(DnsError::MalformedPkt);
-  }
-  let question = &msg.question_li[0];
-  let expected_norm = expected_name.strip_suffix('.').unwrap_or(expected_name);
-  if !question.name.eq_ignore_ascii_case(expected_norm)
-    || question.qtype != qtype_code
-    || question.qclass != CLASS_IN
-  {
-    return Err(DnsError::MalformedPkt);
-  }
+  validate_msg_question(&msg, expected_id, expected_name, qtype_code)?;
   extract_msg_answers(&msg, qtype_code, on_record)
 }
 

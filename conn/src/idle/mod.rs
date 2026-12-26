@@ -124,12 +124,8 @@ pub struct IdleConnPool<D: IdlePollDriver, S: IdleSession> {
   wheel: TimerWheel,
   /// Scratch list of keys whose wheel deadline fired.
   due_li: Vec<IdleKey>,
-  /// Scratch list of aborted keys found by an abort scan.
+  /// Scratch list of aborted keys drained from the slot table.
   abort_li: Vec<IdleKey>,
-  /// Monotonic timestamp of the last full abort scan, absent before the first.
-  last_abort_scan_ms: Option<u64>,
-  /// Coarse sweep interval, used as the ceiling between full abort scans.
-  sweep: Duration,
   /// Monotonic instant of the pool creation, the base of every parked deadline.
   start: Instant,
   /// Reclaim flag shared with the executor tick.
@@ -160,6 +156,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     batch: usize,
     wake: mpsc::Sender<()>,
   ) -> Result<Self> {
+    let _ = sweep;
     let set = IdleTcpSet::new(core)?;
     let reclaim = Rc::new(ReclaimTick::new(wake));
     let start = Instant::now();
@@ -178,8 +175,6 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
       wheel: TimerWheel::new(),
       due_li: Vec::new(),
       abort_li: Vec::new(),
-      last_abort_scan_ms: None,
-      sweep,
       start,
       reclaim,
       reclaim_id: None,
@@ -191,12 +186,6 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
   #[must_use]
   pub fn now_ms(&self) -> u64 {
     u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
-  }
-
-  /// Coarse sweep interval expressed in monotonic milliseconds.
-  #[inline]
-  fn sweep_ms(&self) -> u64 {
-    u64::try_from(self.sweep.as_millis()).unwrap_or(u64::MAX)
   }
 
   /// Dehydrates `req.session` and parks `req.io` inside [`IdleTcpSet`].
@@ -226,6 +215,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     if req.tls.has_buffered_read() {
       return Err(Error::IdleWouldBlock);
     }
+    let pre_aborted = req.abort.is_aborted();
     let now_ms = self.now_ms();
     let (slot, io) = self.make_slot(id, req, now_ms);
     let deadline = slot.wheel_deadline();
@@ -249,6 +239,9 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     self
       .slot_handle
       .bind_key_and_wheel(slot_key, key, wheel_pos);
+    if pre_aborted {
+      self.slot_handle.abort_slot(slot_key);
+    }
     self.key_li.push(key);
     self.mark_reclaim_dirty();
     Ok(key)
@@ -308,6 +301,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     if req.tls.has_buffered_read() {
       return Err(Error::IdleWouldBlock);
     }
+    let pre_aborted = req.abort.is_aborted();
     let now_ms = self.now_ms();
     let (slot, io) = self.make_slot(id, req, now_ms);
     let deadline = slot.wheel_deadline();
@@ -327,6 +321,9 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     self
       .slot_handle
       .bind_key_and_wheel(slot_key, key, wheel_pos);
+    if pre_aborted {
+      self.slot_handle.abort_slot(slot_key);
+    }
     self.key_li.push(key);
     self.mark_reclaim_dirty();
     Ok(key)

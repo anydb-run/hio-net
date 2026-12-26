@@ -34,9 +34,7 @@ use dns_wire::{
 #[cfg(feature = "tcp")]
 use hio_buf::{IoBufMutExt, ReadRentExt, WriteRentExt};
 use hio_buf::{LocalBuf, LocalBufMut};
-#[cfg(feature = "tcp")]
-use hio_exec::timeout;
-use hio_exec::{Either, select, try_now_ns};
+use hio_exec::{Either, select, timeout, try_now_ns};
 use hio_net::NetCore;
 #[cfg(feature = "tcp")]
 use hio_net::{LocalWakeSet, WakeSlot, retry_accept};
@@ -44,8 +42,8 @@ use hio_sync::AbortToken;
 #[cfg(feature = "tcp")]
 use hio_tcp::{TcpListener, TcpStream};
 #[cfg(feature = "tcp")]
-use hio_trait::TcpDriver;
-use hio_trait::{ErrorKind, NS_PER_SEC, NetStdDriver, UdpDriver};
+use hio_trait::{ErrorKind, TcpDriver};
+use hio_trait::{NS_PER_SEC, NetStdDriver, UdpDriver};
 use hio_udp::UdpSock;
 use ihash::IHasher;
 
@@ -57,8 +55,14 @@ const MIN_UDP_PAYLOAD: u16 = 512;
 const UDP_RX_CAP: usize = 4096;
 /// Default number of slots in the fixed-size response rate limit table.
 const RRL_SLOT_CNT: usize = 1024;
+/// Multiplier from per-tuple RRL limit to per-prefix (`/24` or `/56`) burst cap.
+const RRL_PREFIX_MULT: u32 = 8;
+/// Associative probe width inside each RRL slot table.
+const RRL_ASSOC: usize = 4;
 /// Default TTL attached to synthesized RFC 8482 `HINFO` answers.
 const RFC8482_TTL: u32 = 3600;
+/// Default timeout enforced on [`DnsZoneSpi::lookup`] calls.
+const DEFAULT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default idle timeout for TCP connections carrying DNS frames.
 const DEFAULT_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default maximum concurrent DNS-over-TCP connections served per core.
@@ -98,40 +102,37 @@ pub struct DnsZoneReply {
 }
 
 impl DnsZoneReply {
+  /// Builds an empty reply with `rcode` and `authoritative`.
+  #[inline]
+  fn empty(rcode: RCode, authoritative: bool) -> Self {
+    Self {
+      rcode,
+      authoritative,
+      answer_li: Vec::new(),
+      authority_li: Vec::new(),
+      additional_li: Vec::new(),
+    }
+  }
+
   /// Builds an authoritative or non-authoritative `NOERROR` reply with answers.
   #[inline]
   pub fn noerror(authoritative: bool, answer_li: Vec<ResourceRecord>) -> Self {
     Self {
-      rcode: RCode::NoError,
-      authoritative,
       answer_li,
-      authority_li: Vec::new(),
-      additional_li: Vec::new(),
+      ..Self::empty(RCode::NoError, authoritative)
     }
   }
 
   /// Builds an empty `NXDOMAIN` reply.
   #[inline]
   pub fn nxdomain(authoritative: bool) -> Self {
-    Self {
-      rcode: RCode::NxDomain,
-      authoritative,
-      answer_li: Vec::new(),
-      authority_li: Vec::new(),
-      additional_li: Vec::new(),
-    }
+    Self::empty(RCode::NxDomain, authoritative)
   }
 
   /// Builds a `SERVFAIL` reply.
   #[inline]
   pub fn servfail() -> Self {
-    Self {
-      rcode: RCode::ServFail,
-      authoritative: false,
-      answer_li: Vec::new(),
-      authority_li: Vec::new(),
-      additional_li: Vec::new(),
-    }
+    Self::empty(RCode::ServFail, false)
   }
 }
 
@@ -159,6 +160,8 @@ pub struct DnsServerCfg {
   pub max_udp_payload: u16,
   /// Per-bucket UDP response limit per second (`0` disables rate limiting).
   pub rrl_per_sec: u32,
+  /// Maximum time waited for a single [`DnsZoneSpi::lookup`] call before returning `SERVFAIL`.
+  pub lookup_timeout: Duration,
   /// Idle timeout enforced between framed queries on one TCP connection.
   pub tcp_idle_timeout: Duration,
   /// Maximum concurrent DNS-over-TCP connections served per core.
@@ -171,6 +174,7 @@ impl Default for DnsServerCfg {
     Self {
       max_udp_payload: EDNS_UDP_MAX,
       rrl_per_sec: 0,
+      lookup_timeout: DEFAULT_LOOKUP_TIMEOUT,
       tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
       max_tcp_conns: DEFAULT_MAX_TCP_CONNS,
     }
@@ -188,24 +192,34 @@ struct RrlSlot {
 /// Per-core lock-free fixed-slot response rate limiter keyed by client prefix and query hash.
 pub struct RrlTable {
   slot_li: Vec<RrlSlot>,
+  prefix_li: Vec<RrlSlot>,
   limit_per_sec: u32,
+  prefix_limit_per_sec: u32,
 }
 
 impl RrlTable {
   /// Creates a fixed-slot table enforcing `limit_per_sec` (`0` disables limiting).
   pub fn new(limit_per_sec: u32) -> Self {
-    Self {
-      slot_li: vec![RrlSlot::default(); RRL_SLOT_CNT],
-      limit_per_sec,
-    }
+    Self::with_slot_cnt(limit_per_sec, RRL_SLOT_CNT)
   }
 
   /// Creates a table with an explicit power-of-two slot count (minimum 1).
   pub fn with_slot_cnt(limit_per_sec: u32, slot_cnt: usize) -> Self {
+    Self::with_prefix_limit(
+      limit_per_sec,
+      limit_per_sec.saturating_mul(RRL_PREFIX_MULT),
+      slot_cnt,
+    )
+  }
+
+  /// Creates a table with explicit per-tuple and per-prefix (`/24`, `/56`) limits.
+  pub fn with_prefix_limit(limit_per_sec: u32, prefix_limit_per_sec: u32, slot_cnt: usize) -> Self {
     let cap = slot_cnt.max(1).next_power_of_two();
     Self {
       slot_li: vec![RrlSlot::default(); cap],
+      prefix_li: vec![RrlSlot::default(); cap],
       limit_per_sec,
+      prefix_limit_per_sec,
     }
   }
 
@@ -221,29 +235,72 @@ impl RrlTable {
     if self.limit_per_sec == 0 {
       return true;
     }
-    let key = rrl_bucket_key(client, name_norm, qtype, rcode);
     let window_sec = now_ns / NS_PER_SEC;
-    let mask = self.slot_li.len() - 1;
-    let slot = &mut self.slot_li[(key as usize) & mask];
-    if slot.key == key && slot.window_sec == window_sec {
-      if slot.cnt >= self.limit_per_sec {
-        return false;
-      }
-      slot.cnt += 1;
-      return true;
+    let (prefix_key, tuple_key) = rrl_keys(client, name_norm, qtype, rcode);
+    let (p_idx, p_hit) = probe_rrl_slot(&self.prefix_li, prefix_key, window_sec);
+    if self.prefix_limit_per_sec > 0
+      && p_hit
+      && self.prefix_li[p_idx].cnt >= self.prefix_limit_per_sec
+    {
+      return false;
     }
-    *slot = RrlSlot {
-      key,
-      window_sec,
-      cnt: 1,
-    };
+    let (t_idx, t_hit) = probe_rrl_slot(&self.slot_li, tuple_key, window_sec);
+    if t_hit && self.slot_li[t_idx].cnt >= self.limit_per_sec {
+      return false;
+    }
+    commit_rrl_slot(&mut self.slot_li, t_idx, t_hit, tuple_key, window_sec);
+    if self.prefix_limit_per_sec > 0 {
+      commit_rrl_slot(&mut self.prefix_li, p_idx, p_hit, prefix_key, window_sec);
+    }
     true
   }
 }
 
-/// Computes the 64-bit RRL bucket key over the client IP prefix (`/24` or `/56`) and query tuple
-/// without heap allocation.
-fn rrl_bucket_key(client: IpAddr, name_norm: &str, qtype: u16, rcode: u8) -> u64 {
+/// Records an admitted response in `table[idx]`.
+#[inline]
+fn commit_rrl_slot(table: &mut [RrlSlot], idx: usize, hit: bool, key: u64, window_sec: u64) {
+  if hit {
+    table[idx].cnt += 1;
+  } else {
+    table[idx] = RrlSlot {
+      key,
+      window_sec,
+      cnt: 1,
+    };
+  }
+}
+
+/// Probes up to [`RRL_ASSOC`] slots in `table` for `(key, window_sec)`, returning `(idx, hit)`.
+fn probe_rrl_slot(table: &[RrlSlot], key: u64, window_sec: u64) -> (usize, bool) {
+  let mask = table.len() - 1;
+  let probe_cnt = table.len().min(RRL_ASSOC);
+  let base = (key as usize) & mask;
+  let mut free_idx = None;
+  let mut evict_idx = base;
+  let mut min_cnt = u32::MAX;
+  for step in 0..probe_cnt {
+    let idx = (base + step) & mask;
+    let slot = table[idx];
+    if slot.cnt > 0 && slot.window_sec == window_sec && slot.key == key {
+      return (idx, true);
+    }
+    if slot.cnt == 0 || slot.window_sec != window_sec {
+      if free_idx.is_none() {
+        free_idx = Some(idx);
+      }
+    } else if slot.cnt < min_cnt {
+      min_cnt = slot.cnt;
+      evict_idx = idx;
+    }
+  }
+  match free_idx {
+    Some(idx) => (idx, false),
+    None => (evict_idx, false),
+  }
+}
+
+/// Computes `(prefix_key, tuple_key)` for RRL without heap allocation or double-hashing the IP prefix.
+fn rrl_keys(client: IpAddr, name_norm: &str, qtype: u16, rcode: u8) -> (u64, u64) {
   let mut hasher = IHasher::new();
   match client {
     IpAddr::V4(v4) => {
@@ -255,10 +312,11 @@ fn rrl_bucket_key(client: IpAddr, name_norm: &str, qtype: u16, rcode: u8) -> u64
       hasher.write(&v6.octets()[..7]);
     }
   }
+  let prefix_key = hasher.finish();
   hasher.write_u16(qtype);
   hasher.write_u8(rcode);
   hasher.write(name_norm.as_bytes());
-  hasher.finish()
+  (prefix_key, hasher.finish())
 }
 
 /// Extracts the client-advertised EDNS0 UDP payload size, if an `OPT` record is present.
@@ -273,11 +331,8 @@ fn client_edns_udp_size(msg: &Message) -> Option<u16> {
 fn error_reply(id: u16, rd: bool, rcode: RCode, question_li: Vec<Question>) -> Message {
   let mut header = Header {
     id,
-    flags: 0,
     qdcount: question_li.len() as u16,
-    ancount: 0,
-    nscount: 0,
-    arcount: 0,
+    ..Header::default()
   };
   header.set_response(true);
   header.set_rd(rd);
@@ -285,19 +340,18 @@ fn error_reply(id: u16, rd: bool, rcode: RCode, question_li: Vec<Question>) -> M
   Message {
     header,
     question_li,
-    answer_li: Vec::new(),
-    authority_li: Vec::new(),
-    additional_li: Vec::new(),
+    ..Message::default()
   }
 }
 
-/// Handles one raw DNS request and returns `(response, norm_name, qtype)` when a reply is due.
+/// Handles one raw DNS request and returns `(response, norm_name, qtype, udp_limit)` when a reply is due.
 async fn build_response<Z: DnsZoneSpi>(
   raw: &[u8],
   client: SocketAddr,
   is_tcp: bool,
   zone: &Z,
   cfg: DnsServerCfg,
+  stop: &AbortToken,
 ) -> Option<(Message, String, u16, usize)> {
   let req = match Message::decode(raw) {
     Ok(msg) => msg,
@@ -322,38 +376,26 @@ async fn build_response<Z: DnsZoneSpi>(
     Some(advertised) => usize::from(advertised.max(MIN_UDP_PAYLOAD).min(max_cfg)),
     None => usize::from(MIN_UDP_PAYLOAD.min(max_cfg)),
   };
-  if req.header.opcode() != 0 {
-    return Some((
-      error_reply(id, rd, RCode::NotImp, req.question_li),
+  let err_resp = |rcode, q_li| {
+    Some((
+      error_reply(id, rd, rcode, q_li),
       String::new(),
       0,
       udp_limit,
-    ));
+    ))
+  };
+  if req.header.opcode() != 0 {
+    return err_resp(RCode::NotImp, Vec::new());
   }
   if req.question_li.len() != 1 {
-    return Some((
-      error_reply(id, rd, RCode::FormErr, req.question_li),
-      String::new(),
-      0,
-      udp_limit,
-    ));
+    return err_resp(RCode::FormErr, Vec::new());
   }
   let question = req.question_li[0].clone();
   if question.qclass != CLASS_IN {
-    return Some((
-      error_reply(id, rd, RCode::Refused, vec![question]),
-      String::new(),
-      0,
-      udp_limit,
-    ));
+    return err_resp(RCode::Refused, vec![question]);
   }
   let Ok(name_norm) = normalize_name(&question.name) else {
-    return Some((
-      error_reply(id, rd, RCode::FormErr, vec![question]),
-      String::new(),
-      0,
-      udp_limit,
-    ));
+    return err_resp(RCode::FormErr, vec![question]);
   };
   let qtype_raw = question.qtype;
   let zone_reply = if qtype_raw == QType::Any.code() {
@@ -368,6 +410,9 @@ async fn build_response<Z: DnsZoneSpi>(
       }],
     )
   } else if let Some(qtype) = QType::from_code(qtype_raw) {
+    if stop.is_aborted() {
+      return None;
+    }
     let query = DnsQuery {
       name_norm: &name_norm,
       qname_raw: &question.name,
@@ -375,9 +420,15 @@ async fn build_response<Z: DnsZoneSpi>(
       client,
       is_tcp,
     };
-    match zone.lookup(&query).await {
-      Ok(reply) => reply,
-      Err(_) => DnsZoneReply::servfail(),
+    match select(
+      stop.aborted(),
+      timeout(cfg.lookup_timeout, zone.lookup(&query)),
+    )
+    .await
+    {
+      Either::Left(()) => return None,
+      Either::Right(Ok(Ok(reply))) => reply,
+      Either::Right(Ok(Err(_)) | Err(_)) => DnsZoneReply::servfail(),
     }
   } else {
     return Some((
@@ -391,25 +442,11 @@ async fn build_response<Z: DnsZoneSpi>(
   if client_edns.is_some() {
     additional_li.push(ResourceRecord::opt(max_cfg, 0, Vec::new()));
   }
-  let mut header = Header {
-    id,
-    flags: 0,
-    qdcount: 1,
-    ancount: 0,
-    nscount: 0,
-    arcount: 0,
-  };
-  header.set_response(true);
-  header.set_rd(rd);
-  header.set_aa(zone_reply.authoritative);
-  header.set_rcode(zone_reply.rcode);
-  let resp = Message {
-    header,
-    question_li: vec![question],
-    answer_li: zone_reply.answer_li,
-    authority_li: zone_reply.authority_li,
-    additional_li,
-  };
+  let mut resp = error_reply(id, rd, zone_reply.rcode, vec![question]);
+  resp.header.set_aa(zone_reply.authoritative);
+  resp.answer_li = zone_reply.answer_li;
+  resp.authority_li = zone_reply.authority_li;
+  resp.additional_li = additional_li;
   Some((resp, name_norm, qtype_raw, udp_limit))
 }
 
@@ -465,7 +502,7 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
       };
       let raw = &rx.as_slice()[..n];
       let Some((resp, name_norm, qtype_raw, udp_limit)) =
-        build_response(raw, client, false, zone, cfg).await
+        build_response(raw, client, false, zone, cfg, stop).await
       else {
         continue;
       };
@@ -474,7 +511,7 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
           Ok(ns) => ns,
           Err(_) => {
             let origin = *fallback_origin.get_or_insert_with(Instant::now);
-            u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
           }
         };
         if !rrl.allow(
@@ -726,7 +763,7 @@ async fn serve_tcp_conn<D: TcpDriver, Z: DnsZoneSpi>(
       }
     };
     let raw = &rx_body.as_slice()[..msg_len];
-    let Some((resp, ..)) = build_response(raw, client, true, zone, cfg).await else {
+    let Some((resp, ..)) = build_response(raw, client, true, zone, cfg, stop).await else {
       continue;
     };
     let Ok(wire) = resp.encode() else {

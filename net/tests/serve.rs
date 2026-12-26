@@ -4,12 +4,13 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  future::{Future, poll_fn},
+  future::{Future, pending, poll_fn},
+  pin::pin,
   rc::Rc,
-  task::Poll,
+  task::{Context, Poll, Waker},
 };
 
-use hio_exec::{Executor, now_ns};
+use hio_exec::{Executor, now_ns, spawn_local, yield_now};
 use hio_mock::MockDriver;
 use hio_net::{Acceptor, retry_accept};
 use hio_test_support::block_on;
@@ -232,5 +233,160 @@ fn retry_accept_fails_closed_on_permanent_other_and_sleeps_only_on_transient() {
     let err = out.expect_err("ENOTSOCK must exit Acceptor::serve");
     assert_eq!(err.kind(), ErrorKind::Other);
     assert_eq!(err.raw_os_error(), Some(enotsock));
+  });
+}
+
+#[test]
+fn serve_concurrent_with_limit_caps_inflight_and_releases_on_error() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    // Limit == 0 fails fast with InvalidInput.
+    let zero_err = TestAcceptor::new(1)
+      .serve_concurrent_with_limit(0, async |_conn| Ok(()))
+      .await
+      .expect_err("zero concurrency limit must fail");
+    assert_eq!(zero_err.kind(), ErrorKind::InvalidInput);
+
+    // Accept up to 5 connections with max_concurrent == 2.
+    let gate_open = Rc::new(Cell::new(false));
+    let active = Rc::new(Cell::new(0usize));
+    let peak = Rc::new(Cell::new(0usize));
+    let done = Rc::new(RefCell::new(Vec::new()));
+    let accepted = Rc::new(Cell::new(0usize));
+
+    struct CountingAcceptor {
+      total: usize,
+      accepted: Rc<Cell<usize>>,
+    }
+
+    impl Acceptor for CountingAcceptor {
+      type Conn = usize;
+
+      fn accept_next(&self) -> impl Future<Output = IoResult<usize>> {
+        let accepted = Rc::clone(&self.accepted);
+        let total = self.total;
+        poll_fn(move |_| {
+          let idx = accepted.get();
+          accepted.set(idx + 1);
+          Poll::Ready(if idx < total {
+            Ok(idx)
+          } else {
+            Err(IoError::new(ErrorKind::InvalidInput))
+          })
+        })
+      }
+    }
+
+    let listener = CountingAcceptor {
+      total: 5,
+      accepted: Rc::clone(&accepted),
+    };
+    let srv_gate = Rc::clone(&gate_open);
+    let srv_active = Rc::clone(&active);
+    let srv_peak = Rc::clone(&peak);
+    let srv_done = Rc::clone(&done);
+    let srv = spawn_local(async move {
+      listener
+        .serve_concurrent_with_limit(2, move |conn: usize| {
+          let gate = Rc::clone(&srv_gate);
+          let active = Rc::clone(&srv_active);
+          let peak = Rc::clone(&srv_peak);
+          let done = Rc::clone(&srv_done);
+          async move {
+            let now = active.get() + 1;
+            active.set(now);
+            peak.set(peak.get().max(now));
+            while !gate.get() {
+              yield_now().await;
+            }
+            active.set(active.get() - 1);
+            done.borrow_mut().push(conn);
+            if conn % 2 == 0 {
+              Err(IoError::new(ErrorKind::BrokenPipe))
+            } else {
+              Ok(())
+            }
+          }
+        })
+        .await
+    });
+
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    // Exactly 2 handlers may run concurrently; the 3rd connection is NOT accepted yet.
+    assert_eq!(active.get(), 2);
+    assert_eq!(peak.get(), 2);
+    assert_eq!(accepted.get(), 2);
+
+    // Open the gate so tasks finish (half with Err, half with Ok) and release permits.
+    gate_open.set(true);
+    let out = srv.await.expect("serve task join");
+    assert_eq!(
+      out.expect_err("accept exhaustion ends loop").kind(),
+      ErrorKind::InvalidInput
+    );
+    assert_eq!(active.get(), 0);
+    assert_eq!(peak.get(), 2);
+    assert_eq!(done.borrow().len(), 5);
+  });
+}
+
+#[test]
+fn serve_concurrent_with_limit_releases_permit_when_loop_or_handler_drops() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let active = Rc::new(Cell::new(0usize));
+    let peak = Rc::new(Cell::new(0usize));
+    let completed = Rc::new(Cell::new(0usize));
+    let srv_active = Rc::clone(&active);
+    let srv_peak = Rc::clone(&peak);
+    let srv_completed = Rc::clone(&completed);
+
+    let listener = TestAcceptor::new(4);
+    let out = listener
+      .serve_concurrent_with_limit(2, move |conn: usize| {
+        let active = Rc::clone(&srv_active);
+        let peak = Rc::clone(&srv_peak);
+        let completed = Rc::clone(&srv_completed);
+        async move {
+          struct DropCounter {
+            active: Rc<Cell<usize>>,
+          }
+          impl Drop for DropCounter {
+            fn drop(&mut self) {
+              self.active.set(self.active.get() - 1);
+            }
+          }
+          active.set(active.get() + 1);
+          peak.set(peak.get().max(active.get()));
+          let _guard = DropCounter {
+            active: Rc::clone(&active),
+          };
+          if conn == 0 {
+            // Simulate cancelling an inner sub-future while active.
+            let mut stalled = pin!(pending::<()>());
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = stalled.as_mut().poll(&mut cx);
+            return Err(IoError::new(ErrorKind::TimedOut));
+          }
+          yield_now().await;
+          completed.set(completed.get() + 1);
+          Ok(())
+        }
+      })
+      .await;
+    assert_eq!(
+      out.expect_err("accept exhaustion ends loop").kind(),
+      ErrorKind::InvalidInput
+    );
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    assert_eq!(active.get(), 0);
+    assert!(peak.get() <= 2);
+    assert_eq!(completed.get(), 3);
   });
 }

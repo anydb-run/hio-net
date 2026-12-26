@@ -230,11 +230,13 @@ impl<D: TcpDriver> TcpListener<D> {
     .await
   }
 
-  /// Accepts connections and spawns one local task per connection.
+  /// Accepts connections and spawns bounded concurrent local tasks per connection.
   ///
-  /// Every accepted stream is handled by an independent task on this core, so a
-  /// slow handler does not delay the accept loop. A spawn failure ends the loop
-  /// and is returned; handler errors are confined to their own task.
+  /// Every accepted stream is handled by an independent task on this core up to
+  /// the default concurrency bound, so a slow handler does not delay the accept
+  /// loop while excess connections wait in the kernel accept queue. A spawn
+  /// failure ends the loop and is returned; handler errors are confined to their
+  /// own task.
   ///
   /// # Errors
   ///
@@ -244,6 +246,27 @@ impl<D: TcpDriver> TcpListener<D> {
     F: AsyncFn(TcpStream<D>, SocketAddr) -> IoResult<()> + 'static,
   {
     Acceptor::serve_concurrent(self, async move |(stream, peer)| {
+      handler(stream, peer).await
+    })
+    .await
+  }
+
+  /// Accepts connections and spawns at most `max_concurrent` concurrent local
+  /// tasks on this core.
+  ///
+  /// # Errors
+  ///
+  /// Returns an invalid-input error if `max_concurrent == 0`, the accept error,
+  /// or the executor spawn error.
+  pub async fn serve_concurrent_with_limit<F>(
+    self,
+    max_concurrent: usize,
+    handler: F,
+  ) -> IoResult<()>
+  where
+    F: AsyncFn(TcpStream<D>, SocketAddr) -> IoResult<()> + 'static,
+  {
+    Acceptor::serve_concurrent_with_limit(self, max_concurrent, async move |(stream, peer)| {
       handler(stream, peer).await
     })
     .await

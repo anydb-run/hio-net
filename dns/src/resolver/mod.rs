@@ -37,18 +37,10 @@ use self::future::ResolveFuture;
 use crate::{
   AddrList,
   cache::{Answer, DnsCache, Inflight, JoinRole, Leg, NegKind, QueryKey, WaitOutcome},
-  codec::{AddrQType, DnsReply, RCODE_NXDOMAIN},
+  codec::{AddrQType, DnsReply, RCODE_NXDOMAIN, txid_rng_seed},
   conf::{DEFAULT_CACHE_ENTRY, DnsCfg, NormName, normalize_name_into},
   error::{DnsError, Result},
 };
-
-/// Fixed mixing constant of the transaction identifier seed.
-const SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// First multiplier of the SplitMix64 finalizer.
-const MIX_A: u64 = 0xBF58_476D_1CE4_E5B9;
-/// Second multiplier of the SplitMix64 finalizer.
-const MIX_B: u64 = 0x94D0_49BB_1331_11EB;
 
 /// Retries one lookup may make after its leader was cancelled.
 ///
@@ -59,20 +51,6 @@ const MIX_B: u64 = 0x94D0_49BB_1331_11EB;
 /// this caller in a join/abandon spin: past it the caller reports
 /// [`DnsError::Timeout`], which is what the cancelled leader used to publish.
 const ABANDON_RETRY_MAX: u8 = 2;
-
-/// Spreads a clock reading into a well-distributed random seed.
-///
-/// A monotonic clock read starts from a small value, so the SplitMix64
-/// finalizer — Steele, Lea and Flood, "Fast Splittable Pseudorandom Number
-/// Generators", OOPSLA 2014 — mixes every input bit before it seeds the
-/// transaction identifier generator.
-#[inline]
-fn seed_state(val: u64) -> u64 {
-  let mut z = val.wrapping_add(SEED_FALLBACK);
-  z = (z ^ (z >> 30)).wrapping_mul(MIX_A);
-  z = (z ^ (z >> 27)).wrapping_mul(MIX_B);
-  z ^ (z >> 31)
-}
 
 /// One answer plus its TTL.
 struct Lookup {
@@ -125,7 +103,7 @@ fn reply_to_lookup(reply: DnsReply) -> Result<Lookup> {
     };
     return Ok(Lookup {
       answer: Answer::Negative(kind),
-      ttl: reply.neg_ttl.unwrap_or(0),
+      ttl: reply.neg_ttl.unwrap_or_default(),
     });
   }
   Ok(Lookup {
@@ -229,10 +207,7 @@ impl<D: UdpDriver> Resolver<D, SystemClock> {
 impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
   /// Creates a resolver over an explicit cache.
   pub fn with_cache(core: NetCore<D>, cfg: DnsCfg, cache: Rc<DnsCache<C>>) -> Self {
-    // The cache clock is monotonic and works under Miri isolation, unlike the
-    // wall clock, so it seeds the transaction identifiers without an unsupported
-    // system call.
-    let seed = seed_state(cache.now_ns());
+    let seed = txid_rng_seed(cache.now_ns());
     Self {
       inner: Rc::new(ResolverInner {
         core,
@@ -492,7 +467,10 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
         }
       }
     }
-    Err(last_err.unwrap_or(DnsError::NoNameServer))
+    match last_err {
+      Some(err) => Err(err),
+      None => Err(DnsError::NoNameServer),
+    }
   }
 
   /// Returns a fresh transaction identifier.

@@ -7,13 +7,83 @@
 //! accepted connection.
 
 use alloc::rc::Rc;
-use core::{future::Future, time::Duration};
+use core::{
+  cell::{Cell, RefCell},
+  future::{Future, poll_fn},
+  task::{Poll, Waker},
+  time::Duration,
+};
 
 use hio_exec::{sleep, try_spawn_local};
 use hio_trait::{ErrorKind, IoError, IoResult};
 
 /// Default connection backlog of the convenience listener constructors.
 pub const DEFAULT_BACKLOG: i32 = 1024;
+
+/// Default upper bound on concurrent in-flight connection tasks per listener.
+pub const DEFAULT_MAX_CONCURRENT: usize = 1024;
+
+/// Single-core semaphore gate capping concurrent spawned handler tasks.
+struct ConcurrencyGate {
+  avail: Cell<usize>,
+  waiter: RefCell<Option<Waker>>,
+}
+
+/// Clears a pending waiter slot if acquisition is cancelled before completion.
+struct WaitClear<'a>(&'a ConcurrencyGate);
+
+impl Drop for WaitClear<'_> {
+  fn drop(&mut self) {
+    self.0.waiter.borrow_mut().take();
+  }
+}
+
+/// Permit guard that releases one concurrency slot on task completion, error,
+/// or cancellation.
+struct PermitGuard {
+  gate: Rc<ConcurrencyGate>,
+}
+
+impl Drop for PermitGuard {
+  fn drop(&mut self) {
+    self.gate.avail.set(self.gate.avail.get() + 1);
+    if let Some(waker) = self.gate.waiter.borrow_mut().take() {
+      waker.wake();
+    }
+  }
+}
+
+impl ConcurrencyGate {
+  /// Creates a gate admitting up to `max_concurrent` active handler tasks.
+  fn new(max_concurrent: usize) -> Self {
+    Self {
+      avail: Cell::new(max_concurrent),
+      waiter: RefCell::new(None),
+    }
+  }
+
+  /// Waits until one concurrency permit is available and returns its RAII guard.
+  async fn acquire(gate: &Rc<Self>) -> PermitGuard {
+    let _clear = WaitClear(gate);
+    poll_fn(|cx| {
+      let avail = gate.avail.get();
+      if avail > 0 {
+        gate.avail.set(avail - 1);
+        gate.waiter.borrow_mut().take();
+        Poll::Ready(PermitGuard {
+          gate: Rc::clone(gate),
+        })
+      } else {
+        let mut slot = gate.waiter.borrow_mut();
+        if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+          *slot = Some(cx.waker().clone());
+        }
+        Poll::Pending
+      }
+    })
+    .await
+  }
+}
 
 /// Pause before accepting again after the kernel ran out of descriptors or
 /// buffers.
@@ -168,11 +238,14 @@ pub trait Acceptor: Sized {
     }
   }
 
-  /// Accepts connections and spawns one local task per connection.
+  /// Accepts connections and spawns up to `DEFAULT_MAX_CONCURRENT` (1024)
+  /// local tasks at a time.
   ///
   /// Every accepted connection is handled by an independent task on this core,
-  /// so a slow handler does not delay the accept loop. A spawn failure ends the
-  /// loop and is returned; handler errors are confined to their own task.
+  /// so a slow handler does not delay the accept loop while backpressure at the
+  /// concurrency ceiling bounds in-flight tasks and buffers. A spawn failure
+  /// ends the loop and is returned; handler errors are confined to their own
+  /// task.
   ///
   /// # Errors
   ///
@@ -182,12 +255,46 @@ pub trait Acceptor: Sized {
     Self::Conn: 'static,
     F: AsyncFn(Self::Conn) -> IoResult<()> + 'static,
   {
+    self.serve_concurrent_with_limit(DEFAULT_MAX_CONCURRENT, handler)
+  }
+
+  /// Accepts connections and spawns up to `max_concurrent` local tasks at a
+  /// time.
+  ///
+  /// A permit is acquired before each `accept_next`, so excess connections stay
+  /// in the kernel accept queue rather than spawning unbounded tasks. The
+  /// permit is released via RAII when the handler finishes, fails, or is
+  /// cancelled.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ErrorKind::InvalidInput`] when `max_concurrent == 0`, the accept
+  /// error, or the executor spawn error.
+  fn serve_concurrent_with_limit<F>(
+    self,
+    max_concurrent: usize,
+    handler: F,
+  ) -> impl Future<Output = IoResult<()>>
+  where
+    Self::Conn: 'static,
+    F: AsyncFn(Self::Conn) -> IoResult<()> + 'static,
+  {
     async move {
+      if max_concurrent == 0 {
+        return Err(IoError::new(ErrorKind::InvalidInput));
+      }
       let handler = Rc::new(handler);
+      let gate = Rc::new(ConcurrencyGate::new(max_concurrent));
       loop {
+        let permit = ConcurrencyGate::acquire(&gate).await;
         let conn = accept_retry(&self).await?;
         let handler = Rc::clone(&handler);
-        try_spawn_local(async move { (*handler)(conn).await })?;
+        try_spawn_local(async move {
+          let _permit = permit;
+          let res = (*handler)(conn).await;
+          drop(_permit);
+          res
+        })?;
       }
     }
   }

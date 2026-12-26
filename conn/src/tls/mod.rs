@@ -1,13 +1,14 @@
 //! Per-core TLS acceptor with ALPN negotiation, shared buffer pool, and reload watch.
 
 mod sweep;
+mod table;
 
 use core::{
   cell::{Cell, RefCell},
-  future::{Future, ready},
+  future::Future,
   result::Result as CoreResult,
 };
-use std::{borrow::Cow, fs, io::Error as StdIoError, rc::Rc};
+use std::rc::Rc;
 
 use hio_buf::BufPool;
 use hio_cert::{
@@ -16,12 +17,13 @@ use hio_cert::{
   host::{norm_host, wildcard_suffix},
 };
 use hio_cert_trait::{CertBundle, CertLoader, CertScope, ExpiredCert};
+use hio_exec::try_spawn_local;
 use hio_signal::{SignalWatch, watch_reload_with};
-use hio_sync::mpsc;
 use hio_tls::{SniFuture, SniResolve, TlsAcceptor};
-use hio_trait::{IoError, SignalDriver};
-use ihash::HashMap;
+use hio_trait::SignalDriver;
 use sweep::SweepTask;
+use table::{DEFAULT_KEY, async_bundle, host_key, parse_wild_id, sync_bundle, wild_cache_key};
+pub use table::{TlsSource, TlsSourceTable, table_from};
 
 use crate::error::{Error, Result};
 
@@ -37,241 +39,8 @@ pub enum TlsMode {
   Require,
 }
 
-/// Where the server certificate and key come from.
-#[derive(Debug, Clone)]
-pub enum TlsSource {
-  /// PEM certificate chain and private key files.
-  Pem {
-    /// Certificate chain path.
-    cert: Box<str>,
-    /// Private key path.
-    key: Box<str>,
-  },
-  /// DER certificate and PKCS#8 private key bytes.
-  Der {
-    /// Leaf certificate, DER encoded.
-    cert: Vec<u8>,
-    /// Private key, PKCS#8 DER encoded.
-    key: Vec<u8>,
-  },
-}
-
-impl TlsSource {
-  /// Builds a PEM source from a certificate chain and key path.
-  pub fn pem(cert: impl Into<Box<str>>, key: impl Into<Box<str>>) -> Self {
-    Self::Pem {
-      cert: cert.into(),
-      key: key.into(),
-    }
-  }
-
-  /// Builds a DER source from a certificate and a PKCS#8 private key.
-  #[must_use]
-  pub fn der(cert: Vec<u8>, key: Vec<u8>) -> Self {
-    Self::Der { cert, key }
-  }
-}
-
-/// Host-scoped certificate table behind a [`CertStore`].
-#[derive(Clone, Default)]
-pub struct TlsSourceTable {
-  /// Shared table state.
-  inner: Rc<TableInner>,
-}
-
-/// Stored certificate source inside [`TlsSourceTable`].
-#[derive(Clone)]
-enum TableSource {
-  /// PEM paths loaded off-core during handshake misses.
-  Pem { cert: Box<str>, key: Box<str> },
-  /// Shared single-core DER slices so repeated loads never clone payloads.
-  Der { cert: Rc<[u8]>, key: Rc<[u8]> },
-}
-
-impl From<TlsSource> for TableSource {
-  fn from(source: TlsSource) -> Self {
-    match source {
-      TlsSource::Pem { cert, key } => Self::Pem { cert, key },
-      TlsSource::Der { cert, key } => Self::Der {
-        cert: Rc::from(cert),
-        key: Rc::from(key),
-      },
-    }
-  }
-}
-
-/// A wildcard shares one registration key across all matching children.
-struct WildSource {
-  /// Certificate material for every matching child.
-  source: TableSource,
-  /// Full normalized pattern including the leading wildcard.
-  key: Box<str>,
-}
-
-/// State shared by every clone of one source table.
-#[derive(Default)]
-struct TableInner {
-  /// Exact host entries.
-  exact: RefCell<HashMap<Box<str>, TableSource>>,
-  /// Wildcards indexed by suffix.
-  wild: RefCell<HashMap<Box<str>, WildSource>>,
-  /// Fallback source of a host-less or unknown request.
-  default: RefCell<Option<TableSource>>,
-  /// Certificate loads served so far.
-  load_cnt: Cell<u64>,
-  /// Wakes the lazy sweep of the installed store after a load.
-  sweep_wake: RefCell<Option<mpsc::Sender<()>>>,
-}
-
-impl TlsSourceTable {
-  /// Builds an empty table.
-  #[must_use]
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Registers an ASCII case-insensitive host or a single-label wildcard.
-  pub fn insert(&self, host: impl Into<Box<str>>, source: TlsSource) {
-    self.insert_key(host_key(host.into()), source);
-  }
-
-  /// Keeps the backing storage of a normalized host, including long suffixes.
-  fn insert_key(&self, host: Box<str>, source: TlsSource) {
-    let source = TableSource::from(source);
-    if let Some(suffix) = host.strip_prefix("*.") {
-      let suffix: Box<str> = suffix.into();
-      self
-        .inner
-        .wild
-        .borrow_mut()
-        .insert(suffix, WildSource { source, key: host });
-    } else {
-      self.inner.exact.borrow_mut().insert(host, source);
-    }
-  }
-
-  /// Sets the source served without SNI or for an unknown host.
-  pub fn set_default(&self, source: TlsSource) {
-    *self.inner.default.borrow_mut() = Some(TableSource::from(source));
-  }
-
-  /// Certificate loads served so far.
-  #[inline]
-  #[must_use]
-  pub fn load_cnt(&self) -> u64 {
-    self.inner.load_cnt.get()
-  }
-
-  /// Resolves the source and scope of one request without loading it.
-  fn source_of(&self, host: Option<&str>) -> Option<(TableSource, Option<CertScope>)> {
-    if let Some(host) = host {
-      let host = norm_host(Some(host));
-      if let Some(source) = self.inner.exact.borrow().get(host.as_ref()) {
-        return Some((source.clone(), None));
-      }
-      if let Some(suffix) = wildcard_suffix(&host)
-        && let Some(entry) = self.inner.wild.borrow().get(suffix)
-      {
-        return Some((entry.source.clone(), Some(CertScope::Wildcard)));
-      }
-    }
-    self
-      .inner
-      .default
-      .borrow()
-      .clone()
-      .map(|source| (source, Some(CertScope::Default)))
-  }
-
-  /// Installs the wake channel of the lazy sweep task.
-  fn set_wake(&self, wake: mpsc::Sender<()>) {
-    *self.inner.sweep_wake.borrow_mut() = Some(wake);
-  }
-
-  /// Asks the lazy sweep to schedule a pass after the next load.
-  fn wake_sweep(&self) {
-    if let Some(wake) = self.inner.sweep_wake.borrow().as_ref() {
-      let _ = wake.try_send(());
-    }
-  }
-}
-
-/// Reuses a lowercase key without copying its bytes when already normalized.
-fn host_key(host: Box<str>) -> Box<str> {
-  match norm_host(Some(&host)) {
-    Cow::Borrowed(_) => host,
-    Cow::Owned(key) => key.into_boxed_str(),
-  }
-}
-
-impl CertLoader for TlsSourceTable {
-  type Err = Error;
-
-  fn load(
-    &self,
-    host: Option<&str>,
-  ) -> impl Future<Output = CoreResult<Option<CertBundle>, Self::Err>> {
-    self.inner.load_cnt.set(self.inner.load_cnt.get() + 1);
-    self.wake_sweep();
-    let resolved = self.source_of(host);
-    async move {
-      let Some((source, scope)) = resolved else {
-        return Ok(None);
-      };
-      let bundle = match source {
-        TableSource::Der { cert, key } => CertBundle::shared_der(vec![cert], key),
-        TableSource::Pem { cert, key } => {
-          load_pem_async(cert.into_string(), key.into_string()).await?
-        }
-      };
-      Ok(Some(with_scope(bundle, scope)))
-    }
-  }
-
-  fn remove(&self, _cert: &ExpiredCert<'_>) -> impl Future<Output = CoreResult<(), Self::Err>> {
-    ready(Ok(()))
-  }
-}
-
-/// Attaches a resolved scope to a loaded bundle when present.
-#[inline]
-fn with_scope(bundle: CertBundle, scope: Option<CertScope>) -> CertBundle {
-  match scope {
-    Some(scope) => bundle.with_scope(scope),
-    None => bundle,
-  }
-}
-
-/// Reads PEM files on the off-core blocking pool so the event loop never stalls on disk IO.
-async fn load_pem_async(cert: String, key: String) -> Result<CertBundle> {
-  let handle = hio_exec::try_spawn_blocking(move || -> CoreResult<(String, String), StdIoError> {
-    let cert_pem = fs::read_to_string(&cert)?;
-    let key_pem = fs::read_to_string(&key)?;
-    Ok((cert_pem, key_pem))
-  })
-  .map_err(|_| Error::State("async PEM load requires an active hio executor"))?;
-  let (cert_pem, key_pem) = handle
-    .await
-    .map_err(|_| Error::State("async PEM load task cancelled"))?
-    .map_err(IoError::from)?;
-  Ok(CertBundle::pem(cert_pem, key_pem))
-}
-
-/// Converts one control-plane source into an initial encoded bundle.
-fn sync_bundle(source: &TlsSource) -> Result<CertBundle> {
-  Ok(match source {
-    TlsSource::Der { cert, key } => CertBundle::der(
-      vec![cert.clone().into_boxed_slice()],
-      key.clone().into_boxed_slice(),
-    ),
-    TlsSource::Pem { cert, key } => CertBundle::pem(
-      fs::read_to_string(cert.as_ref()).map_err(IoError::from)?,
-      fs::read_to_string(key.as_ref()).map_err(IoError::from)?,
-    ),
-  })
-}
-
 /// Where a slot takes its certificate material from.
+#[derive(Clone)]
 enum SlotSource {
   /// One certificate serves every connection.
   Single(TlsSource),
@@ -279,7 +48,7 @@ enum SlotSource {
   Sni {
     /// Host-scoped sources.
     table: TlsSourceTable,
-    /// Store policy including the ALPN list.
+    /// Store policy including the ALPN list and kTLS setting.
     cfg: CertStoreCfg,
   },
 }
@@ -308,6 +77,8 @@ struct SlotInner {
   alpn_li: Vec<Vec<u8>>,
   /// Installed SIGHUP watch, cancelled when the slot is re-armed or dropped.
   watch: RefCell<Option<SignalWatch>>,
+  /// Monotonic generation preventing stale async reloads from overwriting newer installs.
+  reload_gen: Cell<u64>,
 }
 
 /// Installed SNI resolution state of one slot.
@@ -326,24 +97,50 @@ enum SniState {
 /// Concrete store type of an SNI slot.
 type SniStore = CertStore<SlotLoader, ExecClock>;
 
-/// Reserved internal registration key, never a DNS server name.
-const DEFAULT_KEY: &str = "*";
-
-/// Cache loader forwarding exact/wildcard matches from [`TlsSourceTable`].
+/// Cache loader forwarding exact, wildcard, and default matches from [`TlsSourceTable`].
 struct SlotLoader(TlsSourceTable);
 
 impl CertLoader for SlotLoader {
   type Err = Error;
 
   async fn load(&self, key: Option<&str>) -> CoreResult<Option<CertBundle>, Self::Err> {
-    let host = key.filter(|key| *key != DEFAULT_KEY);
-    Ok(
-      self
-        .0
-        .load(host)
-        .await?
-        .map(|bundle| bundle.with_scope(CertScope::Exact)),
-    )
+    if let Some(key) = key {
+      if self.0.has_exact(key) {
+        return Ok(
+          self
+            .0
+            .load(Some(key))
+            .await?
+            .map(|bundle| bundle.with_scope(CertScope::Exact)),
+        );
+      }
+      if key == DEFAULT_KEY {
+        return Ok(
+          self
+            .0
+            .load(None)
+            .await?
+            .map(|bundle| bundle.with_scope(CertScope::Exact)),
+        );
+      }
+      if let Some(id) = parse_wild_id(key) {
+        return Ok(
+          self
+            .0
+            .load_wild_id(id)
+            .await?
+            .map(|bundle| bundle.with_scope(CertScope::Exact)),
+        );
+      }
+    }
+    let res = self.0.load(key).await?;
+    if res.is_none()
+      && let Some(host) = key
+      && let Some(suffix) = wildcard_suffix(host)
+    {
+      self.0.record_wild_miss(suffix, host);
+    }
+    Ok(res.map(|bundle| bundle.with_scope(CertScope::Exact)))
   }
 
   fn remove(&self, cert: &ExpiredCert<'_>) -> impl Future<Output = CoreResult<(), Self::Err>> {
@@ -352,13 +149,44 @@ impl CertLoader for SlotLoader {
 }
 
 impl SlotInner {
-  /// Re-reads the material and installs a fresh acceptor.
+  /// Advances and returns the slot reload generation.
+  #[inline]
+  fn bump_gen(&self) -> u64 {
+    let next = self.reload_gen.get().wrapping_add(1);
+    self.reload_gen.set(next);
+    next
+  }
+
+  /// Re-reads the material synchronously and installs a fresh acceptor.
   fn reload(&self) -> Result<()> {
+    let _gen = self.bump_gen();
     let acceptor = match &*self.source.borrow() {
       SlotSource::Single(source) => build_acceptor(source, &self.pool, &self.alpn_li)?,
       SlotSource::Sni { table, cfg } => self.install_store(table, cfg),
     };
     *self.cur.borrow_mut() = acceptor;
+    Ok(())
+  }
+
+  /// Re-reads the material asynchronously on the off-core blocking pool and
+  /// installs a fresh acceptor when no newer install superseded it.
+  async fn reload_async(&self) -> Result<()> {
+    let epoch = self.bump_gen();
+    let source = self.source.borrow().clone();
+    match source {
+      SlotSource::Single(source) => {
+        let acceptor = build_acceptor_async(&source, &self.pool, &self.alpn_li).await?;
+        if self.reload_gen.get() == epoch {
+          *self.cur.borrow_mut() = acceptor;
+        }
+      }
+      SlotSource::Sni { table, cfg } => {
+        let acceptor = self.install_store(&table, &cfg);
+        if self.reload_gen.get() == epoch {
+          *self.cur.borrow_mut() = acceptor;
+        }
+      }
+    }
     Ok(())
   }
 
@@ -369,8 +197,9 @@ impl SlotInner {
     build.acceptor
   }
 
-  /// Installs new material and makes it the source of later reloads.
+  /// Installs new material synchronously and makes it the source of later reloads.
   fn install(&self, source: TlsSource) -> Result<()> {
+    let _gen = self.bump_gen();
     let table = match &*self.source.borrow() {
       SlotSource::Single(_) => None,
       SlotSource::Sni { table, .. } => Some(table.clone()),
@@ -378,12 +207,39 @@ impl SlotInner {
     match table {
       Some(table) => {
         table.set_default(source);
-        self.reload()?;
+        if let SniState::Sni { store, .. } = &*self.sni.borrow() {
+          store.invalidate(DEFAULT_KEY);
+        }
       }
       None => {
         let acceptor = build_acceptor(&source, &self.pool, &self.alpn_li)?;
         *self.source.borrow_mut() = SlotSource::Single(source);
         *self.cur.borrow_mut() = acceptor;
+      }
+    }
+    Ok(())
+  }
+
+  /// Installs new material asynchronously without blocking the event loop on PEM disk I/O.
+  async fn install_async(&self, source: TlsSource) -> Result<()> {
+    let epoch = self.bump_gen();
+    let table = match &*self.source.borrow() {
+      SlotSource::Single(_) => None,
+      SlotSource::Sni { table, .. } => Some(table.clone()),
+    };
+    match table {
+      Some(table) => {
+        table.set_default(source);
+        if let SniState::Sni { store, .. } = &*self.sni.borrow() {
+          store.invalidate(DEFAULT_KEY);
+        }
+      }
+      None => {
+        let acceptor = build_acceptor_async(&source, &self.pool, &self.alpn_li).await?;
+        if self.reload_gen.get() == epoch {
+          *self.source.borrow_mut() = SlotSource::Single(source);
+          *self.cur.borrow_mut() = acceptor;
+        }
       }
     }
     Ok(())
@@ -427,6 +283,7 @@ impl TlsAcceptorSlot {
         pool,
         alpn_li,
         watch: RefCell::new(None),
+        reload_gen: Cell::new(0),
       }),
     })
   }
@@ -442,7 +299,7 @@ impl TlsAcceptorSlot {
     alpn_li: Vec<Vec<u8>>,
     cfg: CertStoreCfg,
   ) -> Result<Self> {
-    let cfg = cfg.with_alpn_tcp(alpn_li.clone());
+    let cfg = cfg.with_alpn_tcp(alpn_li.clone()).with_ktls(true);
     let build = build_store(&table, &cfg, &pool);
     Ok(Self {
       inner: Rc::new(SlotInner {
@@ -452,6 +309,7 @@ impl TlsAcceptorSlot {
         pool,
         alpn_li,
         watch: RefCell::new(None),
+        reload_gen: Cell::new(0),
       }),
     })
   }
@@ -497,7 +355,7 @@ impl TlsAcceptorSlot {
     Rc::clone(&self.inner.cur.borrow())
   }
 
-  /// Re-reads the material and installs a fresh acceptor.
+  /// Re-reads the material synchronously and installs a fresh acceptor.
   ///
   /// # Errors
   ///
@@ -507,7 +365,18 @@ impl TlsAcceptorSlot {
     self.inner.reload()
   }
 
-  /// Installs new material and makes it the source of later reloads.
+  /// Re-reads the material asynchronously on the off-core blocking pool and
+  /// installs a fresh acceptor without stalling the event loop.
+  ///
+  /// # Errors
+  ///
+  /// Returns a material, executor, or rustls configuration failure; the previous
+  /// acceptor stays installed.
+  pub async fn reload_async(&self) -> Result<()> {
+    self.inner.reload_async().await
+  }
+
+  /// Installs new material synchronously and makes it the source of later reloads.
   ///
   /// # Errors
   ///
@@ -517,12 +386,24 @@ impl TlsAcceptorSlot {
     self.inner.install(source)
   }
 
+  /// Installs new material asynchronously on the off-core blocking pool and makes
+  /// it the source of later reloads.
+  ///
+  /// # Errors
+  ///
+  /// Returns a material, executor, or rustls configuration failure; the previous
+  /// acceptor and source stay installed.
+  pub async fn install_async(&self, source: TlsSource) -> Result<()> {
+    self.inner.install_async(source).await
+  }
+
   /// Replaces the host table of an SNI slot and drops every cached answer.
   ///
   /// # Errors
   ///
   /// Returns [`Error::State`] when the slot serves a single certificate.
   pub fn install_table(&self, table: TlsSourceTable) -> Result<()> {
+    let _gen = self.inner.bump_gen();
     let (cfg, table) = {
       let source = self.inner.source.borrow();
       match &*source {
@@ -536,7 +417,8 @@ impl TlsAcceptorSlot {
     Ok(())
   }
 
-  /// Registers one host in an SNI slot and invalidates its cached answer.
+  /// Registers one host or wildcard pattern in an SNI slot and invalidates
+  /// only the affected cache keys without rebuilding the whole store.
   ///
   /// # Errors
   ///
@@ -547,10 +429,18 @@ impl TlsAcceptorSlot {
       return Err(Error::State("slot is not SNI driven"));
     };
     let host = host_key(host.into());
-    if host.starts_with("*.") {
-      table.insert_key(host, source);
-      drop(source_ref);
-      return self.reload();
+    if let Some(suffix) = host.strip_prefix("*.") {
+      let suffix: Box<str> = suffix.into();
+      let wild_id = table.insert_key(host, source);
+      if let SniState::Sni { store, .. } = &*self.inner.sni.borrow() {
+        if let Some(id) = wild_id {
+          store.invalidate(&wild_cache_key(id));
+        }
+        for child in table.take_wild_misses(suffix.as_ref()) {
+          store.invalidate(child.as_ref());
+        }
+      }
+      return Ok(());
     }
     table.insert_key(host.clone(), source);
     if let SniState::Sni { store, .. } = &*self.inner.sni.borrow() {
@@ -593,7 +483,8 @@ impl TlsAcceptorSlot {
     Ok(())
   }
 
-  /// Arms a SIGHUP watch on `driver` that reloads this slot after every delivery.
+  /// Arms a SIGHUP watch on `driver` that asynchronously reloads this slot
+  /// after every delivery without blocking the event loop on disk reads.
   ///
   /// # Errors
   ///
@@ -604,8 +495,12 @@ impl TlsAcceptorSlot {
       let Some(inner) = weak.upgrade() else {
         return;
       };
-      if let Err(err) = inner.reload() {
-        log::error!("hio_conn: TLS certificate reload failed: {err}");
+      if let Err(err) = try_spawn_local(async move {
+        if let Err(err) = inner.reload_async().await {
+          log::error!("hio_conn: TLS certificate reload failed: {err}");
+        }
+      }) {
+        log::error!("hio_conn: failed to spawn TLS certificate reload: {err}");
       }
     })?;
     let previous = self.inner.watch.replace(Some(watch));
@@ -620,16 +515,6 @@ impl TlsAcceptorSlot {
   pub(crate) fn negotiated_alpn(reported: Option<&[u8]>) -> Option<Box<[u8]>> {
     reported.map(Box::from)
   }
-}
-
-/// Builds a table from an initial host list.
-#[must_use]
-pub fn table_from(source_li: Vec<(Box<str>, TlsSource)>) -> TlsSourceTable {
-  let table = TlsSourceTable::new();
-  for (host, source) in source_li {
-    table.insert(host, source);
-  }
-  table
 }
 
 /// One freshly built SNI acceptor and its store state.
@@ -659,8 +544,8 @@ impl SniResolve for SlotResolver {
       if let Some(suffix) = wildcard_suffix(&key)
         && let Some(entry) = inner.wild.borrow().get(suffix)
       {
-        let pattern = entry.key.clone();
-        return Box::pin(async move { self.store.resolve_tcp(Some(&pattern)).await });
+        let cache_key = wild_cache_key(entry.id);
+        return Box::pin(async move { self.store.resolve_tcp(Some(&cache_key)).await });
       }
     }
     if inner.default.borrow().is_some() {
@@ -688,13 +573,24 @@ fn build_store(table: &TlsSourceTable, cfg: &CertStoreCfg, pool: &Rc<BufPool>) -
   }
 }
 
-/// Builds an acceptor over one loaded key pair and ALPN protocol list.
+/// Builds an acceptor synchronously for cold-start construction or sync callers.
 fn build_acceptor(
   source: &TlsSource,
   pool: &Rc<BufPool>,
   alpn_li: &[Vec<u8>],
 ) -> Result<Rc<TlsAcceptor>> {
   let bundle = sync_bundle(source)?;
+  let cfg = build_ktls_server_cfg(bundle, alpn_li.to_vec())?;
+  Ok(Rc::new(TlsAcceptor::new(cfg, Rc::clone(pool))))
+}
+
+/// Builds an acceptor asynchronously, offloading PEM file reads to the blocking pool.
+async fn build_acceptor_async(
+  source: &TlsSource,
+  pool: &Rc<BufPool>,
+  alpn_li: &[Vec<u8>],
+) -> Result<Rc<TlsAcceptor>> {
+  let bundle = async_bundle(source).await?;
   let cfg = build_ktls_server_cfg(bundle, alpn_li.to_vec())?;
   Ok(Rc::new(TlsAcceptor::new(cfg, Rc::clone(pool))))
 }

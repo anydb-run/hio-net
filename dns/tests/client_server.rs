@@ -4,7 +4,7 @@
 
 use core::{
   cell::{Cell, RefCell},
-  future::Future,
+  future::{Future, pending},
   time::Duration,
 };
 use std::{
@@ -14,19 +14,22 @@ use std::{
   rc::Rc,
 };
 
-use dns_wire::{CLASS_IN, Header, Message, QType, RCode, RData, ResourceRecord, hinfo_rfc8482};
+use dns_wire::{
+  CLASS_IN, Header, Message, QType, Question, RCode, RData, ResourceRecord, hinfo_rfc8482,
+};
 #[cfg(feature = "tcp")]
-use dns_wire::{Question, decode_tcp_frame_len, encode_tcp_frame};
+use dns_wire::{decode_tcp_frame_len, encode_tcp_frame};
+use fastrand::Rng;
 use hio_buf::LocalBufMut;
 #[cfg(feature = "tcp")]
 use hio_buf::{LocalBuf, ReadRentExt, WriteRentExt};
 use hio_dns::{
-  DnsClient, DnsError, DnsQuery, DnsServer, DnsServerCfg, DnsZoneReply, DnsZoneSpi, QueryMode,
-  RrlTable,
+  ClientQuery, DnsClient, DnsError, DnsQuery, DnsServer, DnsServerCfg, DnsZoneReply, DnsZoneSpi,
+  EDNS_FLAG_DO, MAX_CACHE_TTL_SEC, MAX_PKT_LEN, QueryMode, RrlTable,
 };
-use hio_exec::{Executor, sleep, spawn_local, yield_now};
 #[cfg(feature = "tcp")]
-use hio_exec::{now_ns, timeout};
+use hio_exec::now_ns;
+use hio_exec::{Executor, sleep, spawn_local, timeout, yield_now};
 use hio_mock::MockDriver;
 use hio_net::NetCore;
 use hio_sync::AbortSource;
@@ -1483,5 +1486,664 @@ fn hp3_02_tcp_server_exits_immediately_on_enotsock_accept_error() {
       }
       other => panic!("expected DnsError::Io(ENOTSOCK), got {other:?}"),
     }
+  });
+}
+
+#[test]
+fn dns_client_cache_lru_eviction_and_u32_max_ttl_cap() {
+  let (driver, exec, core) = setup();
+  let sock = UdpSock::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+  let addr = sock.local_addr().expect("addr");
+  let req_cnt = Rc::new(Cell::new(0usize));
+
+  let client = exec.block_on(async {
+    let req_cnt_srv = Rc::clone(&req_cnt);
+    let _srv = spawn_local(async move {
+      loop {
+        let (res, buf) = sock.recv_from(LocalBufMut::with_cap(MAX_PKT_LEN)).await;
+        let Ok((n, peer)) = res else {
+          break;
+        };
+        let req = Message::decode(&buf.as_slice()[..n]).expect("decode req");
+        req_cnt_srv.set(req_cnt_srv.get() + 1);
+        let q = req.question_li[0].clone();
+        let mut hdr = Header {
+          id: req.header.id,
+          qdcount: 1,
+          ..Header::default()
+        };
+        hdr.set_response(true);
+        hdr.set_rd(true);
+        let wire = Message {
+          header: hdr,
+          question_li: vec![q.clone()],
+          answer_li: vec![ResourceRecord {
+            name: q.name,
+            rclass: CLASS_IN,
+            ttl: u32::MAX,
+            rdata: RData::A([192, 0, 2, req_cnt_srv.get() as u8]),
+          }],
+          ..Message::default()
+        }
+        .encode()
+        .expect("encode reply");
+        let mut tx = LocalBufMut::with_cap(wire.len());
+        tx.put_slice(&wire);
+        let _ = sock.send_to(tx.freeze(), peer).await;
+      }
+    });
+
+    let client = DnsClient::new(core.clone(), Duration::from_secs(1)).with_cache_cap(2);
+    // Insert A then B, touch A so B becomes LRU, then insert C -> B is evicted, A stays.
+    let _ = client
+      .query_udp_at(addr, "a.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("a1");
+    let _ = client
+      .query_udp_at(addr, "b.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("b1");
+    let _ = client
+      .query_udp_at(addr, "a.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("a hit");
+    assert_eq!(req_cnt.get(), 2);
+
+    let _ = client
+      .query_udp_at(addr, "c.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("c1");
+    assert_eq!(req_cnt.get(), 3);
+
+    // A must still hit cache; B must miss because it was evicted as LRU.
+    let _ = client
+      .query_udp_at(addr, "a.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("a still cached");
+    assert_eq!(req_cnt.get(), 3);
+    let _ = client
+      .query_udp_at(addr, "b.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("b evicted");
+    assert_eq!(req_cnt.get(), 4);
+
+    // Populate a fresh entry with TTL=u32::MAX to verify MAX_CACHE_TTL_SEC cap.
+    let _ = client
+      .query_udp_at(addr, "ttl.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("ttl seed");
+    assert_eq!(req_cnt.get(), 5);
+    client
+  });
+
+  // Advance mock clock between `block_on` calls so the executor timer wheel stays synced.
+  driver.advance_clock(Duration::from_secs(u64::from(MAX_CACHE_TTL_SEC) - 2));
+  exec.block_on(async {
+    let _ = client
+      .query_udp_at(addr, "ttl.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("ttl still valid before cap");
+    assert_eq!(req_cnt.get(), 5);
+  });
+
+  driver.advance_clock(Duration::from_secs(3));
+  exec.block_on(async {
+    let _ = client
+      .query_udp_at(addr, "ttl.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("ttl expired after MAX_CACHE_TTL_SEC");
+    assert_eq!(req_cnt.get(), 6);
+  });
+}
+
+#[test]
+fn dns_client_singleflight_64_concurrent_queries_coalesce() {
+  const CONCURRENT_CNT: usize = 64;
+  let (_driver, exec, core) = setup();
+  let sock = UdpSock::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+  let addr = sock.local_addr().expect("addr");
+  let req_cnt = Rc::new(Cell::new(0usize));
+
+  exec.block_on(async {
+    let req_cnt_srv = Rc::clone(&req_cnt);
+    let _srv = spawn_local(async move {
+      loop {
+        let (res, buf) = sock.recv_from(LocalBufMut::with_cap(MAX_PKT_LEN)).await;
+        let Ok((n, peer)) = res else {
+          break;
+        };
+        req_cnt_srv.set(req_cnt_srv.get() + 1);
+        sleep(Duration::from_millis(20)).await;
+        let req = Message::decode(&buf.as_slice()[..n]).expect("decode req");
+        let q = req.question_li[0].clone();
+        let mut hdr = Header {
+          id: req.header.id,
+          qdcount: 1,
+          ..Header::default()
+        };
+        hdr.set_response(true);
+        hdr.set_rd(true);
+        let wire = Message {
+          header: hdr,
+          question_li: vec![q.clone()],
+          answer_li: vec![ResourceRecord {
+            name: q.name,
+            rclass: CLASS_IN,
+            ttl: 60,
+            rdata: RData::A([203, 0, 113, 64]),
+          }],
+          ..Message::default()
+        }
+        .encode()
+        .expect("encode reply");
+        let mut tx = LocalBufMut::with_cap(wire.len());
+        tx.put_slice(&wire);
+        let _ = sock.send_to(tx.freeze(), peer).await;
+      }
+    });
+
+    let client = Rc::new(DnsClient::new(core.clone(), Duration::from_secs(1)));
+    let mut task_li = Vec::with_capacity(CONCURRENT_CNT);
+    for _ in 0..CONCURRENT_CNT {
+      let c = Rc::clone(&client);
+      let req =
+        ClientQuery::new(addr, "coalesce.example", QType::A, QueryMode::Cached).with_dnssec(true);
+      task_li.push(spawn_local(async move { c.query(&req).await }));
+    }
+    for task in task_li {
+      let msg = task.await.expect("join").expect("query ok");
+      assert_eq!(msg.answer_li[0].rdata, RData::A([203, 0, 113, 64]));
+    }
+    assert_eq!(
+      req_cnt.get(),
+      1,
+      "64 concurrent identical Cached queries must emit exactly 1 upstream request"
+    );
+  });
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn dns_client_query_tcp_with_dnssec_and_cache_isolation() {
+  let (_driver, exec, core) = setup();
+  let listener =
+    TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind tcp");
+  let addr = listener.local_addr().expect("addr");
+  let plain_hits = Rc::new(Cell::new(0usize));
+  let dnssec_hits = Rc::new(Cell::new(0usize));
+
+  exec.block_on(async {
+    let plain_srv = Rc::clone(&plain_hits);
+    let dnssec_srv = Rc::clone(&dnssec_hits);
+    let _srv = spawn_local(async move {
+      for _ in 0..2 {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let (rlen, lbuf) = stream.read_exact(LocalBufMut::with_cap(2)).await;
+        rlen.expect("read len");
+        let flen = decode_tcp_frame_len(lbuf.as_slice()).expect("len");
+        let (rbody, bbuf) = stream.read_exact(LocalBufMut::with_cap(flen)).await;
+        rbody.expect("read body");
+        let req = Message::decode(&bbuf.as_slice()[..flen]).expect("decode req");
+        let has_do = req.additional_li.iter().any(|rr| {
+          matches!(
+            rr.rdata,
+            RData::Opt {
+              ext_rcode_flags, ..
+            } if (ext_rcode_flags & EDNS_FLAG_DO) != 0
+          )
+        });
+        let is_dnssec = req.header.is_ad() && has_do;
+        if is_dnssec {
+          dnssec_srv.set(dnssec_srv.get() + 1);
+        } else {
+          plain_srv.set(plain_srv.get() + 1);
+        }
+        let mut hdr = Header {
+          id: req.header.id,
+          qdcount: 1,
+          ..Header::default()
+        };
+        hdr.set_response(true);
+        hdr.set_rd(true);
+        hdr.set_ad(is_dnssec);
+        let wire = Message {
+          header: hdr,
+          question_li: req.question_li,
+          answer_li: vec![ResourceRecord {
+            name: "tcp.example".to_owned(),
+            rclass: CLASS_IN,
+            ttl: 60,
+            rdata: RData::A([198, 51, 100, if is_dnssec { 2 } else { 1 }]),
+          }],
+          ..Message::default()
+        }
+        .encode()
+        .expect("encode");
+        let framed = encode_tcp_frame(&wire).expect("frame");
+        let mut tx = LocalBufMut::with_cap(framed.len());
+        tx.put_slice(&framed);
+        let (wres, back) = stream.write_all(tx.freeze()).await;
+        let _ = LocalBuf::try_into_mut(back);
+        wres.expect("write");
+      }
+    });
+
+    let client = DnsClient::new(core.clone(), Duration::from_secs(1));
+    let plain = client
+      .query_tcp_at(addr, "tcp.example", QType::A, QueryMode::Cached)
+      .await
+      .expect("plain tcp");
+    assert!(!plain.header.is_ad());
+    assert_eq!(plain.answer_li[0].rdata, RData::A([198, 51, 100, 1]));
+
+    let dnssec = client
+      .query_tcp_with(addr, "tcp.example", QType::A, QueryMode::Cached, true)
+      .await
+      .expect("dnssec tcp");
+    assert!(dnssec.header.is_ad());
+    assert_eq!(dnssec.answer_li[0].rdata, RData::A([198, 51, 100, 2]));
+    assert_eq!(plain_hits.get(), 1);
+    assert_eq!(dnssec_hits.get(), 1);
+  });
+}
+
+#[test]
+fn rrl_source_prefix_cap_prevents_random_subdomain_overwrite_bypass() {
+  let mut table = RrlTable::with_slot_cnt(2, 1024);
+  let attacker_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+  let sibling_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 200));
+  let innocent_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 101, 7));
+
+  let mut v4_allowed = 0usize;
+  for i in 0..2048usize {
+    let name = format!("rand-{i}.victim.example");
+    let ip = if i % 2 == 0 { attacker_v4 } else { sibling_v4 };
+    if table.allow(ip, &name, QType::A.code(), 0, 500) {
+      v4_allowed += 1;
+    }
+  }
+  assert!(
+    v4_allowed <= 16,
+    "random subdomain rotation inside /24 must stay bounded by prefix cap, allowed={v4_allowed}"
+  );
+  assert!(
+    table.allow(innocent_v4, "ok.example", QType::A.code(), 0, 600),
+    "unrelated /24 must not be blocked by attacker's /24 flood"
+  );
+
+  // Verify /56 IPv6 prefix enforcement as well.
+  let attacker_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x100, 0, 0, 0, 1));
+  let sibling_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x1aa, 0, 0, 0, 9));
+  let mut v6_allowed = 0usize;
+  for i in 0..2048usize {
+    let name = format!("v6-{i}.victim.example");
+    let ip = if i % 2 == 0 { attacker_v6 } else { sibling_v6 };
+    if table.allow(ip, &name, QType::Aaaa.code(), 0, 700) {
+      v6_allowed += 1;
+    }
+  }
+  assert!(
+    v6_allowed <= 16,
+    "random subdomain rotation inside /56 must stay bounded, allowed={v6_allowed}"
+  );
+}
+
+#[test]
+fn udp_error_reply_does_not_echo_multi_question_or_unknown_opcode() {
+  let (_driver, exec, core) = setup();
+  let lookup_cnt = Rc::new(Cell::new(0));
+  let any_called = Rc::new(Cell::new(false));
+  let version = Rc::new(Cell::new(0));
+
+  exec.block_on(async {
+    let (srv_addr, abort) = spawn_udp_zone(
+      &core,
+      DnsServerCfg::default(),
+      lookup_cnt,
+      any_called,
+      version,
+    );
+    let cli_sock =
+      UdpSock::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind cli");
+
+    // 1. Multi-question FormErr query (4 long questions) must not echo question_li.
+    let multi_q = Message {
+      header: Header {
+        id: 0xAA01,
+        flags: 0x0100,
+        qdcount: 4,
+        ..Header::default()
+      },
+      question_li: (0..4)
+        .map(|i| Question {
+          name: format!("long-amplification-label-{i}.example.com"),
+          qtype: QType::Txt.code(),
+          qclass: CLASS_IN,
+        })
+        .collect(),
+      ..Message::default()
+    }
+    .encode()
+    .expect("encode multi_q");
+    let mut tx1 = LocalBufMut::with_cap(multi_q.len());
+    tx1.put_slice(&multi_q);
+    let (sres, _) = cli_sock.send_to(tx1.freeze(), srv_addr).await;
+    sres.expect("send multi_q");
+    let (rres, rx1) = cli_sock.recv_from(LocalBufMut::with_cap(MAX_PKT_LEN)).await;
+    let (n1, _) = rres.expect("recv multi_q reply");
+    let resp1 = Message::decode(&rx1.as_slice()[..n1]).expect("decode multi_q reply");
+    assert_eq!(resp1.header.id, 0xAA01);
+    assert_eq!(resp1.header.rcode(), Some(RCode::FormErr));
+    assert!(resp1.question_li.is_empty());
+    assert!(n1 < multi_q.len());
+
+    // 2. Unknown opcode (opcode=5 -> NotImp) must not echo question_li.
+    let mut bad_op_hdr = Header {
+      id: 0xAA02,
+      flags: 0,
+      qdcount: 1,
+      ..Header::default()
+    };
+    bad_op_hdr.set_opcode(5);
+    let bad_op = Message {
+      header: bad_op_hdr,
+      question_li: vec![Question {
+        name: "amplified-unknown-opcode-question.example.com".to_owned(),
+        qtype: QType::Txt.code(),
+        qclass: CLASS_IN,
+      }],
+      ..Message::default()
+    }
+    .encode()
+    .expect("encode bad_op");
+    let mut tx2 = LocalBufMut::with_cap(bad_op.len());
+    tx2.put_slice(&bad_op);
+    let (sres2, _) = cli_sock.send_to(tx2.freeze(), srv_addr).await;
+    sres2.expect("send bad_op");
+    let (rres2, rx2) = cli_sock.recv_from(LocalBufMut::with_cap(MAX_PKT_LEN)).await;
+    let (n2, _) = rres2.expect("recv bad_op reply");
+    let resp2 = Message::decode(&rx2.as_slice()[..n2]).expect("decode bad_op reply");
+    assert_eq!(resp2.header.id, 0xAA02);
+    assert_eq!(resp2.header.rcode(), Some(RCode::NotImp));
+    assert!(resp2.question_li.is_empty());
+    assert!(n2 < bad_op.len());
+
+    abort.abort();
+    yield_now().await;
+  });
+}
+
+struct SelectiveUdpHangZone {
+  entered_hang: Rc<Cell<bool>>,
+}
+
+impl DnsZoneSpi for SelectiveUdpHangZone {
+  type Err = &'static str;
+
+  async fn lookup(&self, req: &DnsQuery<'_>) -> Result<DnsZoneReply, Self::Err> {
+    if req.name_norm == "hang.example" {
+      self.entered_hang.set(true);
+      pending::<()>().await;
+    }
+    Ok(DnsZoneReply::noerror(
+      true,
+      vec![ResourceRecord {
+        name: req.name_norm.to_owned(),
+        rclass: CLASS_IN,
+        ttl: 60,
+        rdata: RData::A([192, 0, 2, 77]),
+      }],
+    ))
+  }
+}
+
+#[test]
+fn udp_server_hung_zone_times_out_servfail_and_exits_on_stop() {
+  let (_driver, exec, core) = setup();
+  exec.block_on(async {
+    let sock =
+      UdpSock::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind udp");
+    let addr = sock.local_addr().expect("addr");
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let entered_hang = Rc::new(Cell::new(false));
+    let zone = SelectiveUdpHangZone {
+      entered_hang: Rc::clone(&entered_hang),
+    };
+    let cfg = DnsServerCfg {
+      lookup_timeout: Duration::from_millis(40),
+      ..DnsServerCfg::default()
+    };
+    let srv_task = spawn_local(async move {
+      DnsServer::<MockDriver, SelectiveUdpHangZone>::serve_udp(sock, &zone, cfg, &token).await
+    });
+
+    let client = DnsClient::new(core.clone(), Duration::from_millis(500));
+    let fail_msg = client
+      .query_udp_at(addr, "hang.example", QType::A, QueryMode::DirectNoCache)
+      .await
+      .expect("hung zone lookup must return SERVFAIL");
+    assert_eq!(fail_msg.header.rcode(), Some(RCode::ServFail));
+
+    // Subsequent normal query succeeds immediately without being blocked.
+    let ok_msg = client
+      .query_udp_at(addr, "ok.example", QType::A, QueryMode::DirectNoCache)
+      .await
+      .expect("normal query after timeout");
+    assert_eq!(ok_msg.answer_li[0].rdata, RData::A([192, 0, 2, 77]));
+
+    // Trigger stop while a lookup is actively stalled inside zone.lookup.
+    entered_hang.set(false);
+    let cli_sock =
+      UdpSock::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind cli");
+    let q_wire = Message {
+      header: Header {
+        id: 0xBEEF,
+        flags: 0x0100,
+        qdcount: 1,
+        ..Header::default()
+      },
+      question_li: vec![Question {
+        name: "hang.example".to_owned(),
+        qtype: QType::A.code(),
+        qclass: CLASS_IN,
+      }],
+      ..Message::default()
+    }
+    .encode()
+    .expect("encode");
+    let mut tx = LocalBufMut::with_cap(q_wire.len());
+    tx.put_slice(&q_wire);
+    let (sres, _) = cli_sock.send_to(tx.freeze(), addr).await;
+    sres.expect("send hang query");
+
+    for _ in 0..32 {
+      if entered_hang.get() {
+        break;
+      }
+      yield_now().await;
+    }
+    assert!(entered_hang.get(), "zone.lookup must have started");
+
+    abort.abort();
+    timeout(Duration::from_millis(200), srv_task)
+      .await
+      .expect("serve_udp must exit promptly on abort even while zone.lookup is pending")
+      .expect("serve_udp join")
+      .expect("serve_udp exit ok");
+  });
+}
+
+#[test]
+fn dns_client_outside_executor_produces_distinct_nonzero_seeded_txids() {
+  let (_driver, exec, core) = setup();
+  // Construct two clients outside any entered executor context.
+  let c1 = DnsClient::new(core.clone(), Duration::from_millis(200));
+  let c2 = DnsClient::new(core.clone(), Duration::from_millis(200));
+
+  let sock1 = UdpSock::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind 1");
+  let addr1 = sock1.local_addr().expect("addr1");
+  let sock2 = UdpSock::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind 2");
+  let addr2 = sock2.local_addr().expect("addr2");
+
+  let (seq1, seq2) = exec.block_on(async move {
+    let collect = |sock: UdpSock<MockDriver>| {
+      spawn_local(async move {
+        let mut ids = Vec::with_capacity(8);
+        for _ in 0..8 {
+          let (res, buf) = sock.recv_from(LocalBufMut::with_cap(MAX_PKT_LEN)).await;
+          let (n, peer) = res.expect("recv");
+          let req = Message::decode(&buf.as_slice()[..n]).expect("decode");
+          ids.push(req.header.id);
+          let mut hdr = Header {
+            id: req.header.id,
+            qdcount: 1,
+            ..Header::default()
+          };
+          hdr.set_response(true);
+          hdr.set_rd(true);
+          let wire = Message {
+            header: hdr,
+            question_li: req.question_li,
+            answer_li: vec![ResourceRecord {
+              name: "id.example".to_owned(),
+              rclass: CLASS_IN,
+              ttl: 60,
+              rdata: RData::A([192, 0, 2, 1]),
+            }],
+            ..Message::default()
+          }
+          .encode()
+          .expect("encode");
+          let mut tx = LocalBufMut::with_cap(wire.len());
+          tx.put_slice(&wire);
+          let _ = sock.send_to(tx.freeze(), peer).await;
+        }
+        ids
+      })
+    };
+
+    let t1 = collect(sock1);
+    let t2 = collect(sock2);
+    for _ in 0..8 {
+      let _ = c1
+        .query_udp_at(addr1, "id.example", QType::A, QueryMode::DirectNoCache)
+        .await
+        .expect("c1 query");
+      let _ = c2
+        .query_udp_at(addr2, "id.example", QType::A, QueryMode::DirectNoCache)
+        .await
+        .expect("c2 query");
+    }
+    (t1.await.expect("t1"), t2.await.expect("t2"))
+  });
+
+  // Compute the legacy constant-0 SplitMix64 sequence to verify neither client matches it.
+  let mut z = 0x9E37_79B9_7F4A_7C15_u64;
+  z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+  z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+  let zero_seed = z ^ (z >> 31);
+  let mut zero_rng = Rng::with_seed(zero_seed);
+  let zero_seq: Vec<u16> = (1u16..=8).map(|s| zero_rng.u16(..) ^ s).collect();
+
+  assert_ne!(
+    seq1, seq2,
+    "two clients built outside executor must not share TXID sequences"
+  );
+  assert_ne!(
+    seq1, zero_seq,
+    "client 1 must not degrade to constant-0 seed"
+  );
+  assert_ne!(
+    seq2, zero_seq,
+    "client 2 must not degrade to constant-0 seed"
+  );
+}
+
+#[test]
+fn dns_client_udp_ignores_malformed_and_wrong_question_same_id_before_valid_reply() {
+  let (_driver, exec, core) = setup();
+  let sock = UdpSock::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+  let addr = sock.local_addr().expect("addr");
+
+  exec.block_on(async {
+    let _srv = spawn_local(async move {
+      let (res, buf) = sock.recv_from(LocalBufMut::with_cap(MAX_PKT_LEN)).await;
+      let (n, peer) = res.expect("recv");
+      let req = Message::decode(&buf.as_slice()[..n]).expect("decode req");
+      let id = req.header.id;
+
+      // 1. Same source + same TXID + QR=1, but truncated/malformed wire payload.
+      let mut malformed = vec![0u8; 16];
+      malformed[0..2].copy_from_slice(&id.to_be_bytes());
+      malformed[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+      malformed[4..6].copy_from_slice(&1u16.to_be_bytes());
+      malformed[12] = 63; // Truncated label length exceeding remaining packet bytes.
+      let mut tx_bad = LocalBufMut::with_cap(malformed.len());
+      tx_bad.put_slice(&malformed);
+      let _ = sock.send_to(tx_bad.freeze(), peer).await;
+
+      // 2. Same source + same TXID + QR=1, valid DNS wire message but wrong question name.
+      let mut wrong_hdr = Header {
+        id,
+        qdcount: 1,
+        ..Header::default()
+      };
+      wrong_hdr.set_response(true);
+      wrong_hdr.set_rd(true);
+      let wrong_wire = Message {
+        header: wrong_hdr,
+        question_li: vec![Question {
+          name: "spoof.example".to_owned(),
+          qtype: QType::A.code(),
+          qclass: CLASS_IN,
+        }],
+        answer_li: vec![ResourceRecord {
+          name: "spoof.example".to_owned(),
+          rclass: CLASS_IN,
+          ttl: 60,
+          rdata: RData::A([198, 51, 100, 99]),
+        }],
+        ..Message::default()
+      }
+      .encode()
+      .expect("encode wrong");
+      let mut tx_wrong = LocalBufMut::with_cap(wrong_wire.len());
+      tx_wrong.put_slice(&wrong_wire);
+      let _ = sock.send_to(tx_wrong.freeze(), peer).await;
+
+      // 3. Valid reply arrives before timeout and must still succeed.
+      sleep(Duration::from_millis(10)).await;
+      let mut ok_hdr = Header {
+        id,
+        qdcount: 1,
+        ..Header::default()
+      };
+      ok_hdr.set_response(true);
+      ok_hdr.set_rd(true);
+      let ok_wire = Message {
+        header: ok_hdr,
+        question_li: req.question_li,
+        answer_li: vec![ResourceRecord {
+          name: "target.example".to_owned(),
+          rclass: CLASS_IN,
+          ttl: 60,
+          rdata: RData::A([192, 0, 2, 88]),
+        }],
+        ..Message::default()
+      }
+      .encode()
+      .expect("encode ok");
+      let mut tx_ok = LocalBufMut::with_cap(ok_wire.len());
+      tx_ok.put_slice(&ok_wire);
+      let _ = sock.send_to(tx_ok.freeze(), peer).await;
+    });
+
+    let client = DnsClient::new(core.clone(), Duration::from_millis(500));
+    let reply = client
+      .query_udp_at(addr, "target.example", QType::A, QueryMode::DirectNoCache)
+      .await
+      .expect("valid reply after malformed and wrong-question packets must succeed");
+    assert_eq!(reply.answer_li[0].rdata, RData::A([192, 0, 2, 88]));
   });
 }

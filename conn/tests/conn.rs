@@ -868,37 +868,114 @@ fn tls_source_table_async_pem_offload_and_zero_clone_der() {
 
 #[test]
 fn idle_slot_observer_tracks_insert_and_remove() {
+  type ObsEvent = (u8, Option<hio_slab::SlabKey>, u64);
   #[derive(Default)]
   struct Log {
-    events: Vec<(u8, hio_slab::SlabKey, u64)>,
+    events: Vec<ObsEvent>,
   }
   struct Obs(Rc<RefCell<Log>>);
   impl IdleSlotObserver<EchoSession> for Obs {
     fn on_insert(&mut self, key: hio_slab::SlabKey, slot: &IdleSlot<EchoSession>) {
-      self.0.borrow_mut().events.push((1, key, slot.id()));
+      self.0.borrow_mut().events.push((1, Some(key), slot.id()));
     }
 
     fn on_remove(&mut self, key: hio_slab::SlabKey, slot: &IdleSlot<EchoSession>) {
-      self.0.borrow_mut().events.push((2, key, slot.id()));
+      self.0.borrow_mut().events.push((2, Some(key), slot.id()));
     }
 
     fn on_clear(&mut self) {
-      let _ = &self.0;
+      self.0.borrow_mut().events.push((3, None, 0));
     }
   }
 
-  let handle = IdleSlotHandle::<EchoSession>::new_test();
-  let k1 = handle.test_insert(11, EchoSession { tag: 1 }, AbortSource::new().token());
-  let log = Rc::new(RefCell::new(Log::default()));
-  handle.set_observer(Obs(Rc::clone(&log)));
-  let k2 = handle.test_insert(22, EchoSession { tag: 2 }, AbortSource::new().token());
-  assert!(handle.test_remove(k1));
-  assert!(handle.test_remove(k2));
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let mut pool =
+      IdleConnPool::<MockDriver, EchoSession>::new(core.clone(), Duration::from_millis(50), 16)
+        .expect("pool");
 
-  assert_eq!(
-    log.borrow().events,
-    vec![(1, k1, 11), (1, k2, 22), (2, k1, 11), (2, k2, 22)]
-  );
+    let (_c1, s1) = driver.tcp_pair().expect("tcp_pair 1");
+    let (_c2, s2) = driver.tcp_pair().expect("tcp_pair 2");
+    let (_c3, s3) = driver.tcp_pair().expect("tcp_pair 3");
+    let abort_src = AbortSource::new();
+
+    let _k1 = pool
+      .park_keyed(
+        11,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core.clone(), s1),
+          tls: IdleTls::Plain,
+          abort: abort_src.token(),
+          session: EchoSession { tag: 1 },
+          idle_timeout_ms: 0,
+          deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
+        },
+      )
+      .expect("park 11");
+
+    let log = Rc::new(RefCell::new(Log::default()));
+    let handle: IdleSlotHandle<EchoSession> = pool.slot_handle();
+    handle.set_observer(Obs(Rc::clone(&log)));
+    let sk1 = log.borrow().events[0].1.expect("replayed slab key for 11");
+
+    let k2 = pool
+      .park_keyed(
+        22,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core.clone(), s2),
+          tls: IdleTls::Plain,
+          abort: abort_src.token(),
+          session: EchoSession { tag: 2 },
+          idle_timeout_ms: 0,
+          deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
+        },
+      )
+      .expect("park 22");
+    let sk2 = log.borrow().events[1].1.expect("inserted slab key for 22");
+
+    assert!(handle.abort_slot(sk1));
+    let swept = pool.sweep();
+    assert_eq!(swept.resumed_li.len(), 1);
+    assert_eq!(swept.resumed_li[0].id, 11);
+    assert_eq!(pool.close_key(k2), Some(22));
+
+    let _k3 = pool
+      .park_keyed(
+        33,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core, s3),
+          tls: IdleTls::Plain,
+          abort: abort_src.token(),
+          session: EchoSession { tag: 3 },
+          idle_timeout_ms: 0,
+          deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
+        },
+      )
+      .expect("park 33");
+    let sk3 = log.borrow().events[4].1.expect("inserted slab key for 33");
+    assert_eq!(pool.close_remaining(), vec![33]);
+
+    assert_eq!(
+      log.borrow().events,
+      vec![
+        (1, Some(sk1), 11),
+        (1, Some(sk2), 22),
+        (2, Some(sk1), 11),
+        (2, Some(sk2), 22),
+        (1, Some(sk3), 33),
+        (2, Some(sk3), 33),
+        (3, None, 0),
+      ]
+    );
+  });
 }
 
 #[test]

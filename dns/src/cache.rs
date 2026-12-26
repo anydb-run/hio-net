@@ -10,7 +10,10 @@
 //! network query. The first call becomes the leader, every later call waits on
 //! the leader's [`Notify`] and reads the same `Rc` result.
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  hash::Hash,
+};
 use std::rc::Rc;
 
 use hio_exec::{ReclaimSlot, SystemClock, WeakReclaim};
@@ -20,7 +23,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   AddrList,
-  codec::AddrQType,
+  codec::{AddrQType, MAX_CACHE_TTL_SEC},
   conf::normalize_name_into,
   error::{DnsError, Result},
 };
@@ -117,47 +120,39 @@ impl QueryKey {
   }
 }
 
-/// One answer held in the slot table.
-struct CacheNode {
-  /// Key the answer belongs to.
-  key: QueryKey,
-  /// Answer shared with every reader of the entry.
-  answer: Answer,
-  /// Absolute clock reading after which the answer is stale.
+/// Computes the monotonic expiry timestamp capped at [`MAX_CACHE_TTL_SEC`].
+#[inline]
+fn expiry_ns(now_ns: u64, ttl_sec: u32) -> u64 {
+  let capped = ttl_sec.min(MAX_CACHE_TTL_SEC);
+  now_ns.saturating_add(u64::from(capped).saturating_mul(NS_PER_SEC))
+}
+
+/// One entry held in the O(1) slot LRU table.
+struct LruNode<K, V> {
+  key: K,
+  val: V,
   expire_ns: u64,
-  /// Less recently used neighbour.
   prev: usize,
-  /// More recently used neighbour.
   next: usize,
 }
 
-/// Mutable state of [`DnsCache`].
-struct CacheInner {
-  /// Slot table; vacated slots stay `None` until they are reused.
-  node_li: Vec<Option<CacheNode>>,
-  /// Slots currently free.
+/// O(1) bounded slot table with doubly-linked LRU order and min-expiry tracking.
+struct SlotLru<K, V> {
+  node_li: Vec<Option<LruNode<K, V>>>,
   vacant_li: Vec<usize>,
-  /// Host name to the slot of each record type, [`NIL`] when absent.
-  key_map: HashMap<Rc<str>, [usize; QTYPE_CNT]>,
-  /// Most recently used slot.
   head: usize,
-  /// Least recently used slot.
   tail: usize,
-  /// Number of live entries.
   entry_cnt: usize,
-  /// Hard bound on live entries.
   max_entry: usize,
-  /// Smallest expiry reading of any live entry, so a sweep before it is a no-op.
   min_expire_ns: u64,
 }
 
-impl CacheInner {
+impl<K, V> SlotLru<K, V> {
   /// Creates an empty slot table.
   fn new(max_entry: usize) -> Self {
     Self {
       node_li: Vec::new(),
       vacant_li: Vec::new(),
-      key_map: HashMap::new(),
       head: NIL,
       tail: NIL,
       entry_cnt: 0,
@@ -166,13 +161,13 @@ impl CacheInner {
     }
   }
 
-  /// Borrows live slot `idx`.
-  fn node(&self, idx: usize) -> Option<&CacheNode> {
+  #[inline]
+  fn node(&self, idx: usize) -> Option<&LruNode<K, V>> {
     self.node_li.get(idx).and_then(Option::as_ref)
   }
 
-  /// Mutably borrows live slot `idx`.
-  fn node_mut(&mut self, idx: usize) -> Option<&mut CacheNode> {
+  #[inline]
+  fn node_mut(&mut self, idx: usize) -> Option<&mut LruNode<K, V>> {
     self.node_li.get_mut(idx).and_then(Option::as_mut)
   }
 
@@ -209,24 +204,18 @@ impl CacheInner {
     self.head = idx;
   }
 
-  /// Removes slot `idx` from the table.
-  ///
-  /// The host stays in `key_map` while its other record type is still cached,
-  /// and leaves once both slots are empty, so a host never leaves an empty
-  /// array behind.
-  fn remove_slot(&mut self, idx: usize) {
-    self.detach(idx);
-    let Some(node) = self.node_li.get_mut(idx).and_then(Option::take) else {
-      return;
-    };
-    let host = node.key.host();
-    let qidx = qtype_idx(node.key.qtype());
-    if let Some(slot) = self.key_map.get_mut(host) {
-      slot[qidx] = NIL;
-      if slot.iter().all(|&slot_idx| slot_idx == NIL) {
-        self.key_map.remove(host);
-      }
+  /// Moves slot `idx` to the front of the LRU chain if it is not already there.
+  fn touch(&mut self, idx: usize) {
+    if self.head != idx {
+      self.detach(idx);
+      self.push_front(idx);
     }
+  }
+
+  /// Removes slot `idx` from the LRU chain and returns its node.
+  fn take_slot(&mut self, idx: usize) -> Option<LruNode<K, V>> {
+    self.detach(idx);
+    let node = self.node_li.get_mut(idx).and_then(Option::take)?;
     self.vacant_li.push(idx);
     self.entry_cnt = self.entry_cnt.saturating_sub(1);
     if self.entry_cnt == 0 {
@@ -234,57 +223,32 @@ impl CacheInner {
       // without walking the vacated slots.
       self.min_expire_ns = u64::MAX;
     }
+    Some(node)
   }
 
-  /// Looks `(host, qtype)` up and shares the stored answer.
-  ///
-  /// The entry already owns the answer behind an `Rc`, so a resolver hit can
-  /// hand that handle to its caller and copy the list only when the caller
-  /// really needs an owned [`AddrList`].
-  #[inline]
-  fn get_rc_str<C: Clock>(&mut self, host: &str, qtype: AddrQType, clock: &C) -> Option<Answer> {
-    let idx = self.key_map.get(host)?[qtype_idx(qtype)];
-    if idx == NIL {
-      return None;
-    }
-    // The key lookup comes first, so a miss never reads the clock at all.
-    let expire_ns = self.node(idx)?.expire_ns;
-    if expire_ns <= clock.now_ns() {
-      self.remove_slot(idx);
-      return None;
-    }
-    let answer = self.node(idx)?.answer.clone();
-    if self.head != idx {
-      self.detach(idx);
-      self.push_front(idx);
-    }
-    Some(answer)
+  /// Reports whether slot `idx` is absent or expired at `now_ns`.
+  fn is_expired(&self, idx: usize, now_ns: u64) -> bool {
+    self.node(idx).is_none_or(|node| node.expire_ns <= now_ns)
   }
 
-  /// Inserts or refreshes `key` and evicts the least recently used entries.
-  fn insert(&mut self, key: QueryKey, answer: Answer, expire_ns: u64) {
-    if self.max_entry == 0 {
-      return;
+  /// Touches slot `idx` and borrows its value.
+  fn touch_get(&mut self, idx: usize) -> Option<&V> {
+    self.touch(idx);
+    self.node(idx).map(|node| &node.val)
+  }
+
+  /// Updates an existing slot in place and promotes it to the front.
+  fn update_slot(&mut self, idx: usize, val: V, expire_ns: u64) {
+    if let Some(node) = self.node_mut(idx) {
+      node.val = val;
+      node.expire_ns = expire_ns;
     }
-    let qidx = qtype_idx(key.qtype());
-    let existing = self.key_map.get(key.host()).map_or(NIL, |slot| slot[qidx]);
-    if existing != NIL {
-      if let Some(node) = self.node_mut(existing) {
-        node.answer = answer;
-        node.expire_ns = expire_ns;
-      }
-      if self.head != existing {
-        self.detach(existing);
-        self.push_front(existing);
-      }
-      self.min_expire_ns = self.min_expire_ns.min(expire_ns);
-      return;
-    }
-    // A full table has a live tail: `entry_cnt` counts the live slots.
-    while self.entry_cnt >= self.max_entry {
-      let tail = self.tail;
-      self.remove_slot(tail);
-    }
+    self.touch(idx);
+    self.min_expire_ns = self.min_expire_ns.min(expire_ns);
+  }
+
+  /// Allocates or reuses a slot for `(key, val, expire_ns)` and returns its index.
+  fn alloc_slot(&mut self, key: K, val: V, expire_ns: u64) -> usize {
     let idx = match self.vacant_li.pop() {
       Some(idx) => idx,
       None => {
@@ -293,28 +257,33 @@ impl CacheInner {
         idx
       }
     };
-    self
-      .key_map
-      .entry(Rc::clone(&key.host))
-      .or_insert([NIL; QTYPE_CNT])[qidx] = idx;
-    let node = CacheNode {
+    self.node_li[idx] = Some(LruNode {
       key,
-      answer,
+      val,
       expire_ns,
       prev: NIL,
       next: NIL,
-    };
-    self.node_li[idx] = Some(node);
+    });
     self.entry_cnt += 1;
     self.min_expire_ns = self.min_expire_ns.min(expire_ns);
     self.push_front(idx);
+    idx
   }
 
-  /// Drops every entry whose expiry reading passed.
-  ///
-  /// The cached minimum expiry skips the whole scan while no entry can be
-  /// stale, which is the common case for a 1 Hz sweep over long TTLs.
-  fn evict_expired(&mut self, now_ns: u64) -> usize {
+  /// Drops least-recently-used slots until `entry_cnt <= cap`, calling `on_remove` per key.
+  fn evict_to(&mut self, cap: usize, mut on_remove: impl FnMut(&K)) {
+    while self.entry_cnt > cap {
+      let tail = self.tail;
+      if let Some(node) = self.take_slot(tail) {
+        on_remove(&node.key);
+      } else {
+        break;
+      }
+    }
+  }
+
+  /// Drops every entry whose expiry reading passed and invokes `on_remove` per key.
+  fn evict_expired(&mut self, now_ns: u64, mut on_remove: impl FnMut(&K)) -> usize {
     if now_ns < self.min_expire_ns {
       return 0;
     }
@@ -325,8 +294,10 @@ impl CacheInner {
       let expire_ns = self.node_li[idx].as_ref().map(|node| node.expire_ns);
       match expire_ns {
         Some(expire_ns) if expire_ns <= now_ns => {
-          self.remove_slot(idx);
-          cnt += 1;
+          if let Some(node) = self.take_slot(idx) {
+            on_remove(&node.key);
+            cnt += 1;
+          }
         }
         Some(expire_ns) => min_expire_ns = min_expire_ns.min(expire_ns),
         None => {}
@@ -335,6 +306,148 @@ impl CacheInner {
     }
     self.min_expire_ns = min_expire_ns;
     cnt
+  }
+
+  fn clear(&mut self) {
+    self.node_li.clear();
+    self.vacant_li.clear();
+    self.head = NIL;
+    self.tail = NIL;
+    self.entry_cnt = 0;
+    self.min_expire_ns = u64::MAX;
+  }
+}
+
+/// Generic O(1) bounded TTL-LRU map shared by [`crate::DnsClient`].
+pub(crate) struct TtlLruMap<K, V> {
+  lru: SlotLru<K, V>,
+  key_map: HashMap<K, usize>,
+}
+
+impl<K: Eq + Hash + Clone, V> TtlLruMap<K, V> {
+  pub(crate) fn new(max_entry: usize) -> Self {
+    Self {
+      lru: SlotLru::new(max_entry),
+      key_map: HashMap::new(),
+    }
+  }
+
+  pub(crate) fn set_max_entry(&mut self, max_entry: usize) {
+    self.lru.max_entry = max_entry;
+    self.lru.evict_to(max_entry, |key| {
+      self.key_map.remove(key);
+    });
+  }
+
+  pub(crate) fn clear(&mut self) {
+    self.lru.clear();
+    self.key_map.clear();
+  }
+
+  pub(crate) fn get(&mut self, key: &K, now_ns: u64) -> Option<&V> {
+    let &idx = self.key_map.get(key)?;
+    if self.lru.is_expired(idx, now_ns) {
+      if let Some(node) = self.lru.take_slot(idx) {
+        self.key_map.remove(&node.key);
+      }
+      return None;
+    }
+    self.lru.touch_get(idx)
+  }
+
+  pub(crate) fn insert(&mut self, key: K, val: V, ttl_sec: u32, now_ns: u64) {
+    if self.lru.max_entry == 0 || ttl_sec == 0 {
+      return;
+    }
+    let expire_ns = expiry_ns(now_ns, ttl_sec);
+    if let Some(&existing) = self.key_map.get(&key) {
+      self.lru.update_slot(existing, val, expire_ns);
+      return;
+    }
+    self.lru.evict_to(self.lru.max_entry - 1, |evicted| {
+      self.key_map.remove(evicted);
+    });
+    let idx = self.lru.alloc_slot(key.clone(), val, expire_ns);
+    self.key_map.insert(key, idx);
+  }
+}
+
+/// Removes one record-type slot for `key` from `key_map`, dropping the host when empty.
+fn detach_host_slot(key_map: &mut HashMap<Rc<str>, [usize; QTYPE_CNT]>, key: &QueryKey) {
+  let host = key.host();
+  let qidx = qtype_idx(key.qtype());
+  if let Some(slot) = key_map.get_mut(host) {
+    slot[qidx] = NIL;
+    if slot.iter().all(|&slot_idx| slot_idx == NIL) {
+      key_map.remove(host);
+    }
+  }
+}
+
+/// Mutable state of [`DnsCache`].
+struct CacheInner {
+  /// O(1) slot LRU table.
+  lru: SlotLru<QueryKey, Answer>,
+  /// Host name to the slot of each record type, [`NIL`] when absent.
+  key_map: HashMap<Rc<str>, [usize; QTYPE_CNT]>,
+}
+
+impl CacheInner {
+  /// Creates an empty slot table.
+  fn new(max_entry: usize) -> Self {
+    Self {
+      lru: SlotLru::new(max_entry),
+      key_map: HashMap::new(),
+    }
+  }
+
+  /// Removes slot `idx` from the table.
+  fn remove_slot(&mut self, idx: usize) {
+    let Some(node) = self.lru.take_slot(idx) else {
+      return;
+    };
+    detach_host_slot(&mut self.key_map, &node.key);
+  }
+
+  /// Looks `(host, qtype)` up and shares the stored answer.
+  #[inline]
+  fn get_rc_str<C: Clock>(&mut self, host: &str, qtype: AddrQType, clock: &C) -> Option<Answer> {
+    let idx = self.key_map.get(host)?[qtype_idx(qtype)];
+    if idx == NIL {
+      return None;
+    }
+    // The key lookup comes first, so a miss never reads the clock at all.
+    if self.lru.is_expired(idx, clock.now_ns()) {
+      self.remove_slot(idx);
+      return None;
+    }
+    self.lru.touch_get(idx).cloned()
+  }
+
+  /// Inserts or refreshes `key` and evicts the least recently used entries.
+  fn insert(&mut self, key: QueryKey, answer: Answer, expire_ns: u64) {
+    if self.lru.max_entry == 0 {
+      return;
+    }
+    let qidx = qtype_idx(key.qtype());
+    let existing = self.key_map.get(key.host()).map_or(NIL, |slot| slot[qidx]);
+    if existing != NIL {
+      self.lru.update_slot(existing, answer, expire_ns);
+      return;
+    }
+    self.lru.evict_to(self.lru.max_entry - 1, |evicted| {
+      detach_host_slot(&mut self.key_map, evicted);
+    });
+    let host = Rc::clone(&key.host);
+    let idx = self.lru.alloc_slot(key, answer, expire_ns);
+    self.key_map.entry(host).or_insert([NIL; QTYPE_CNT])[qidx] = idx;
+  }
+
+  /// Drops every entry whose expiry reading passed.
+  fn evict_expired(&mut self, now_ns: u64) -> usize {
+    self
+      .lru
+      .evict_expired(now_ns, |key| detach_host_slot(&mut self.key_map, key))
   }
 }
 
@@ -362,26 +475,25 @@ struct InflightKey {
 }
 
 /// Shared outcome of one in-flight query.
-pub(crate) struct Inflight {
+pub(crate) struct Inflight<V = Rc<AddrList>> {
   /// Wakes every waiter once the leader stored the outcome or was abandoned.
   notify: Notify,
-  /// Outcome of the leader, absent until it finishes. The address list stays
-  /// behind an `Rc` and the error is `Copy`, so reading the outcome is cheap.
-  out: RefCell<Option<Result<Rc<AddrList>>>>,
+  /// Outcome of the leader, absent until it finishes.
+  out: RefCell<Option<Result<V>>>,
   /// Set when the leader vanished without an answer, which is not the same as a
   /// failed query: the waiters must join again instead of reporting an error.
   abandoned: Cell<bool>,
 }
 
 /// Why one wait on an [`Inflight`] slot ended.
-pub(crate) enum WaitOutcome {
+pub(crate) enum WaitOutcome<V = AddrList> {
   /// The leader published an outcome, success or failure.
-  Done(Result<AddrList>),
+  Done(Result<V>),
   /// The leader was cancelled before it queried, so every waiter has to retry.
   Abandoned,
 }
 
-impl Inflight {
+impl<V: Clone> Inflight<V> {
   /// Creates an in-flight slot with no outcome yet.
   fn new() -> Self {
     Self {
@@ -392,16 +504,12 @@ impl Inflight {
   }
 
   /// Waits for the leader and returns a private copy of its outcome.
-  pub(crate) async fn wait(&self) -> WaitOutcome {
+  pub(crate) async fn wait_raw(&self) -> WaitOutcome<V> {
     loop {
-      // A finished outcome clones cheaply: the list is `Rc`-shared and the
-      // error is `Copy`.
       let out = self.out.borrow().clone();
       if let Some(out) = out {
-        return WaitOutcome::Done(out.map(|addr_li| addr_li.as_ref().clone()));
+        return WaitOutcome::Done(out);
       }
-      // `abandon` stores no outcome, so the two flags never race: a slot is
-      // either completed once or abandoned once.
       if self.abandoned.get() {
         return WaitOutcome::Abandoned;
       }
@@ -410,12 +518,105 @@ impl Inflight {
   }
 }
 
+impl Inflight<Rc<AddrList>> {
+  /// Waits for the resolver leader and clones its address list.
+  pub(crate) async fn wait(&self) -> WaitOutcome<AddrList> {
+    match self.wait_raw().await {
+      WaitOutcome::Done(out) => WaitOutcome::Done(out.map(|addr_li| addr_li.as_ref().clone())),
+      WaitOutcome::Abandoned => WaitOutcome::Abandoned,
+    }
+  }
+}
+
 /// Which half of a coalesced lookup the caller owns.
-pub(crate) enum JoinRole {
+pub(crate) enum JoinRole<V = Rc<AddrList>> {
   /// Caller must run the query and complete the slot.
-  Lead(Rc<Inflight>),
+  Lead(Rc<Inflight<V>>),
   /// Caller must wait for the leader.
-  Wait(Rc<Inflight>),
+  Wait(Rc<Inflight<V>>),
+}
+
+/// Map of active in-flight slots keyed by lookup identity.
+type InflightMap<K, V> = RefCell<HashMap<K, Rc<Inflight<V>>>>;
+
+/// Generic singleflight coalescing table keyed by `K`.
+pub(crate) struct Singleflight<K, V> {
+  inflight_map: InflightMap<K, V>,
+}
+
+impl<K: Eq + Hash, V: Clone> Singleflight<K, V> {
+  /// Creates an empty singleflight table.
+  pub(crate) fn new() -> Self {
+    Self {
+      inflight_map: RefCell::new(HashMap::new()),
+    }
+  }
+
+  /// Joins the in-flight query for `key`, or becomes its leader.
+  pub(crate) fn join(&self, key: K) -> JoinRole<V> {
+    let mut inflight_map = self.inflight_map.borrow_mut();
+    if let Some(state) = inflight_map.get(&key) {
+      return JoinRole::Wait(Rc::clone(state));
+    }
+    let state = Rc::new(Inflight::new());
+    inflight_map.insert(key, Rc::clone(&state));
+    JoinRole::Lead(state)
+  }
+
+  /// Publishes the leader outcome and wakes every waiter.
+  pub(crate) fn complete(&self, key: &K, state: &Rc<Inflight<V>>, out: Result<V>) {
+    self.remove_inflight(key);
+    *state.out.borrow_mut() = Some(out);
+    state.notify.notify_waiter_li();
+  }
+
+  /// Releases the in-flight entry of `key` without an outcome and wakes waiters.
+  pub(crate) fn abandon(&self, key: &K, state: &Rc<Inflight<V>>) {
+    self.remove_inflight(key);
+    state.abandoned.set(true);
+    state.notify.notify_waiter_li();
+  }
+
+  /// Drops the in-flight entry of `key` from the table.
+  fn remove_inflight(&self, key: &K) {
+    let removed = self.inflight_map.borrow_mut().remove(key);
+    // The `Rc` leaves the borrow before it drops, so a destructor may re-enter.
+    drop(removed);
+  }
+}
+
+/// Drop guard ensuring a cancelled singleflight leader abandons its slot.
+pub(crate) struct SingleflightGuard<'a, K: Eq + Hash, V: Clone> {
+  table: &'a Singleflight<K, V>,
+  key: K,
+  state: Rc<Inflight<V>>,
+  armed: bool,
+}
+
+impl<'a, K: Eq + Hash, V: Clone> SingleflightGuard<'a, K, V> {
+  /// Arms a guard for one singleflight leader.
+  pub(crate) fn new(table: &'a Singleflight<K, V>, key: K, state: &Rc<Inflight<V>>) -> Self {
+    Self {
+      table,
+      key,
+      state: Rc::clone(state),
+      armed: true,
+    }
+  }
+
+  /// Publishes the real outcome and disarms the guard.
+  pub(crate) fn publish(mut self, out: Result<V>) {
+    self.table.complete(&self.key, &self.state, out);
+    self.armed = false;
+  }
+}
+
+impl<K: Eq + Hash, V: Clone> Drop for SingleflightGuard<'_, K, V> {
+  fn drop(&mut self) {
+    if self.armed {
+      self.table.abandon(&self.key, &self.state);
+    }
+  }
 }
 
 /// Bounded TTL cache with in-flight coalescing.
@@ -423,7 +624,7 @@ pub struct DnsCache<C: Clock + 'static = SystemClock> {
   /// LRU and TTL state.
   inner: RefCell<CacheInner>,
   /// In-flight lookups keyed by answer key and transport leg.
-  inflight_map: RefCell<HashMap<InflightKey, Rc<Inflight>>>,
+  inflight: Singleflight<InflightKey, Rc<AddrList>>,
   /// Clock shared with the resolver that inserts entries.
   clock: Rc<C>,
   /// Registration owning the cache's 1 Hz hook.
@@ -442,7 +643,7 @@ impl<C: Clock + 'static> DnsCache<C> {
   pub fn with_clock(max_entry: usize, clock: Rc<C>) -> Rc<Self> {
     let cache = Rc::new(Self {
       inner: RefCell::new(CacheInner::new(max_entry)),
-      inflight_map: RefCell::new(HashMap::new()),
+      inflight: Singleflight::new(),
       clock,
       reclaim: ReclaimSlot::new(),
     });
@@ -471,7 +672,7 @@ impl<C: Clock + 'static> DnsCache<C> {
   /// Number of live entries.
   #[inline]
   pub fn len(&self) -> usize {
-    self.inner.borrow().entry_cnt
+    self.inner.borrow().lru.entry_cnt
   }
 
   /// Whether the cache holds no live entry.
@@ -485,10 +686,9 @@ impl<C: Clock + 'static> DnsCache<C> {
     self.insert_answer(key, Answer::Addr(Rc::new(addr_li)), ttl);
   }
 
-  /// Stores any answer, positive or negative, for `ttl` seconds.
+  /// Stores any answer, positive or negative, for `ttl` seconds (capped at [`MAX_CACHE_TTL_SEC`]).
   pub(crate) fn insert_answer(&self, key: QueryKey, answer: Answer, ttl: u32) {
-    let ttl_ns = u64::from(ttl).saturating_mul(NS_PER_SEC);
-    let expire_ns = self.now_ns().saturating_add(ttl_ns);
+    let expire_ns = expiry_ns(self.now_ns(), ttl);
     self.inner.borrow_mut().insert(key, answer, expire_ns);
   }
 
@@ -527,17 +727,10 @@ impl<C: Clock + 'static> DnsCache<C> {
 
   /// Joins the in-flight query for `(key, leg)`, or becomes its leader.
   pub(crate) fn join(&self, key: &QueryKey, leg: Leg) -> JoinRole {
-    let inflight_key = InflightKey {
+    self.inflight.join(InflightKey {
       key: key.clone(),
       leg,
-    };
-    let mut inflight_map = self.inflight_map.borrow_mut();
-    if let Some(state) = inflight_map.get(&inflight_key) {
-      return JoinRole::Wait(Rc::clone(state));
-    }
-    let state = Rc::new(Inflight::new());
-    inflight_map.insert(inflight_key, Rc::clone(&state));
-    JoinRole::Lead(state)
+    })
   }
 
   /// Publishes the leader outcome, caches a success and wakes every waiter.
@@ -556,39 +749,27 @@ impl<C: Clock + 'static> DnsCache<C> {
     if let Some((answer, ttl)) = cache
       && ttl > 0
     {
-      let ttl_ns = u64::from(ttl).saturating_mul(NS_PER_SEC);
-      let expire_ns = self.now_ns().saturating_add(ttl_ns);
-      self
-        .inner
-        .borrow_mut()
-        .insert(key.clone(), answer, expire_ns);
+      self.insert_answer(key.clone(), answer, ttl);
     }
-    self.remove_inflight(key, leg);
-    *state.out.borrow_mut() = Some(out);
-    state.notify.notify_waiter_li();
+    self.inflight.complete(
+      &InflightKey {
+        key: key.clone(),
+        leg,
+      },
+      state,
+      out,
+    );
   }
 
   /// Releases the in-flight entry of `(key, leg)` without an outcome.
-  ///
-  /// The leader was cancelled by its own caller, so no answer failed and none
-  /// arrived: the slot is marked abandoned and the entry leaves the table, which
-  /// lets the next lookup of the same key lead the query itself. Reporting a
-  /// timeout here would hand every waiter an error that no name server produced.
   pub(crate) fn abandon(&self, key: &QueryKey, leg: Leg, state: &Rc<Inflight>) {
-    self.remove_inflight(key, leg);
-    state.abandoned.set(true);
-    state.notify.notify_waiter_li();
-  }
-
-  /// Drops the in-flight entry of `(key, leg)` from the table.
-  fn remove_inflight(&self, key: &QueryKey, leg: Leg) {
-    let removed = self.inflight_map.borrow_mut().remove(&InflightKey {
-      key: key.clone(),
-      leg,
-    });
-    // The `Rc` leaves the borrow before it drops, so a destructor may re-enter
-    // the cache.
-    drop(removed);
+    self.inflight.abandon(
+      &InflightKey {
+        key: key.clone(),
+        leg,
+      },
+      state,
+    );
   }
 }
 

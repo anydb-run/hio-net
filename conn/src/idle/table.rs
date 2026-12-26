@@ -4,15 +4,9 @@ use core::{cell::RefCell, mem::take, num::NonZeroU64};
 use std::rc::Rc;
 
 use hio_slab::{PagedGenSlab, SlabKey};
-use hio_sync::AbortToken;
-use hio_trait::{IdleKey, TcpDriver};
+use hio_trait::{IdleKey, IdlePollDriver, TcpDriver};
 
-use super::{
-  IdleConnPool,
-  slot::{IdleOverlayState, IdleSlot},
-  wheel::NO_NODE,
-};
-use crate::stream::IdleTls;
+use super::{IdleConnPool, slot::IdleSlot};
 
 /// Observer notified whenever a parked slot enters, leaves, or clears the table.
 ///
@@ -157,17 +151,6 @@ impl<S> IdleSlotHandle<S> {
     table.aborted = reusable;
   }
 
-  /// Collects every parked slot whose `AbortToken` fired into `out` in a single borrow.
-  pub(super) fn collect_aborted_tokens_into(&self, out: &mut Vec<IdleKey>) {
-    out.clear();
-    let table = self.inner.borrow();
-    for (_, slot) in table.slot_slab.iter() {
-      if slot.abort_token.is_aborted() {
-        out.push(slot.key);
-      }
-    }
-  }
-
   /// Clears every slot and pending abort entry during a forced close.
   pub(super) fn clear(&self) {
     let mut table = self.inner.borrow_mut();
@@ -185,7 +168,11 @@ impl<S> IdleSlotHandle<S> {
 
   /// Releases empty slot pages above the steady-state watermark.
   pub(super) fn reclaim_idle(&self, now_ns: u64) -> usize {
-    self.inner.borrow_mut().slot_slab.reclaim_idle(now_ns)
+    let mut table = self.inner.borrow_mut();
+    if table.aborted.is_empty() && table.aborted.capacity() > 64 {
+      table.aborted = Vec::new();
+    }
+    table.slot_slab.reclaim_idle(now_ns)
   }
 
   /// Number of live parked slots.
@@ -278,54 +265,9 @@ impl<S> IdleSlotHandle<S> {
       f(key, slot);
     }
   }
-
-  /// Creates an empty handle with no socket set, for table-level tests.
-  #[doc(hidden)]
-  #[must_use]
-  pub fn new_test() -> Self {
-    Self::default()
-  }
-
-  /// Inserts one test slot into the shared table and returns its key.
-  #[doc(hidden)]
-  pub fn test_insert(&self, id: u64, session: S, abort_token: AbortToken) -> SlabKey {
-    let slot = IdleSlot {
-      slot_idx: 0,
-      id,
-      key: IdleKey::from_u64(0),
-      session,
-      tls: IdleTls::Plain,
-      abort: false,
-      abort_token,
-      overlay: IdleOverlayState::None,
-      idle_deadline_ms: 0,
-      deep_at_ms: 0,
-      wheel_pos: NO_NODE,
-      tenant_id: None,
-    };
-    self.insert(slot)
-  }
-
-  /// Removes a slot from the shared table for tests.
-  #[doc(hidden)]
-  pub fn test_remove(&self, key: SlabKey) -> bool {
-    self.remove(key).is_some()
-  }
-
-  /// Reports whether `key` carries the abort mark.
-  #[doc(hidden)]
-  #[must_use]
-  pub fn test_is_aborted(&self, key: SlabKey) -> bool {
-    self
-      .inner
-      .borrow()
-      .slot_slab
-      .get(key)
-      .is_some_and(|slot| slot.abort)
-  }
 }
 
-impl<D: hio_trait::IdlePollDriver + TcpDriver, S: super::IdleSession> IdleConnPool<D, S> {
+impl<D: IdlePollDriver + TcpDriver, S: super::IdleSession> IdleConnPool<D, S> {
   /// Borrows the metadata of one parked connection.
   #[inline]
   pub fn with_slot<R>(&self, key: IdleKey, f: impl FnOnce(&IdleSlot<S>) -> R) -> Option<R> {
