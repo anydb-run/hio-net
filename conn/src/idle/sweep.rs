@@ -11,7 +11,10 @@ use super::{
 impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
   /// Resolves aborted connections and every timing-wheel deadline that elapsed.
   pub fn sweep(&mut self) -> IdleSweep<D, S> {
-    let now_ms = self.now_ms();
+    self.sweep_at(self.now_ms())
+  }
+
+  fn sweep_at(&mut self, now_ms: u64) -> IdleSweep<D, S> {
     let mut out = IdleSweep::default();
     if self.key_li.is_empty() {
       return out;
@@ -145,3 +148,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     Some(id)
   }
 }
+
+#[cfg(test)]
+#[path = "../../tests/idle/boundary.rs"]
+mod boundary;
