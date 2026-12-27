@@ -86,10 +86,12 @@ fn frame(idx: usize) -> Vec<u8> {
 #[test]
 fn tcp_stream_stays_under_128_byte() {
   // One shared core pointer, the 16-byte mock handle and one empty window slot.
-  assert!(
-    size_of::<TcpStream<MockDriver>>() <= 40,
-    "idle stream must stay far under 128 bytes"
-  );
+  const {
+    assert!(
+      size_of::<TcpStream<MockDriver>>() <= 40,
+      "idle stream must stay far under 128 bytes"
+    );
+  }
 }
 
 #[test]
@@ -1171,10 +1173,12 @@ mod platform {
     let (driver, _wake) = OsDriver::new(&DriverCfg::new()).expect("create the platform driver");
     // The 32-byte backend handle, one core pointer and one empty window slot
     // leave the idle stream well inside the 128-byte budget.
-    assert!(
-      size_of::<TcpStream<OsDriver>>() <= 64,
-      "idle platform stream must stay far under 128 bytes"
-    );
+    const {
+      assert!(
+        size_of::<TcpStream<OsDriver>>() <= 64,
+        "idle platform stream must stay far under 128 bytes"
+      );
+    }
     let core = NetCore::new(Rc::clone(&driver));
     let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind std listener");
     let addr = std_listener.local_addr().expect("listener address");

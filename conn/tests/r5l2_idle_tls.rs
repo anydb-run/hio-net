@@ -28,7 +28,7 @@ use hio_exec::{Executor, join, sleep, spawn_local, yield_now};
 use hio_mock::MockDriver;
 use hio_net::NetCore;
 use hio_slab::SlabKey;
-use hio_sync::AbortSource;
+use hio_sync::{AbortSource, TryRecvError, mpsc};
 use hio_tcp::TcpStream;
 use hio_trait::{DriverCfg, IdleEvent, SignalKind};
 
@@ -318,6 +318,76 @@ fn idle_pool_abort_watch_detach_keeps_group_alive_until_last_slot_leaves()
     assert_eq!(out.resumed_li.len(), 1);
     assert_eq!(out.resumed_li[0].id, 3);
     assert!(pool.is_empty());
+    Ok(())
+  })
+}
+
+#[test]
+fn idle_pool_drop_cancels_abort_watch_tasks() -> CoreResult<(), Box<dyn CoreError>> {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new())?;
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let (wake, mut wake_rx) = mpsc::channel(1);
+    let mut pool =
+      IdleConnPool::<MockDriver, SteadySession>::new_with_wake(core.clone(), 16, wake)?;
+
+    let abort_a = AbortSource::new();
+    let abort_b = AbortSource::new();
+    let mut clients = Vec::with_capacity(3);
+    for id in 1..=3_u64 {
+      let (c, s) = driver.tcp_pair()?;
+      clients.push(TcpStream::from_raw_sock(core.clone(), c));
+      let abort = if id <= 2 {
+        abort_a.token()
+      } else {
+        abort_b.token()
+      };
+      pool.park_keyed(
+        id,
+        IdleParkReq {
+          io: TcpStream::from_raw_sock(core.clone(), s),
+          tls: IdleTls::Plain,
+          abort,
+          session: SteadySession,
+          idle_timeout_ms: 0,
+          deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
+        },
+      )?;
+    }
+    assert_eq!(pool.len(), 3);
+
+    // Two deduplicated watcher groups (two slots on `abort_a`, one on `abort_b`)
+    // are spawned; one executor round parks both tasks on their abort tokens.
+    yield_now().await;
+
+    let slots = pool.slot_handle();
+    // Drop the pool without `close_remaining()`, then check the external
+    // read-only handle still observes every parked slot.
+    drop(pool);
+    assert_eq!(slots.live_cnt(), 3);
+
+    // The root future resumed inside the previous turn's post-drive `poll_root`,
+    // so the first yield returns at the next turn's pre-drive `poll_root` and
+    // yields again before `drive_budget_entered` runs in that same turn. Only
+    // then does the scheduler poll the cancelled watcher tasks and drop their
+    // futures, releasing the wake senders, shared inbox, and abort tokens.
+    yield_now().await;
+    yield_now().await;
+    assert!(wake_rx.is_closed());
+    assert!(matches!(wake_rx.try_recv(), Err(TryRecvError::Closed)));
+
+    // Firing both sources after the pool is gone emits no stray wakeup because
+    // every deduplicated watcher task has already been torn down.
+    abort_a.abort();
+    abort_b.abort();
+    yield_now().await;
+    yield_now().await;
+    assert_eq!(slots.live_cnt(), 3);
+    assert!(wake_rx.is_closed());
+    assert!(matches!(wake_rx.try_recv(), Err(TryRecvError::Closed)));
     Ok(())
   })
 }

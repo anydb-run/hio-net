@@ -86,7 +86,8 @@ impl IdleAbortInbox {
     }
   }
 
-  fn clear(&mut self) {
+  /// Cancels every pending external abort watcher and clears the inbox.
+  pub(super) fn clear(&mut self) {
     self.pending_external.clear();
     for (_, entry) in self.abort_watches.drain() {
       entry.task.abort();
@@ -99,6 +100,12 @@ impl IdleAbortInbox {
     }
     if self.abort_watches.is_empty() && self.abort_watches.capacity() > 64 {
       self.abort_watches = HashMap::default();
+    }
+    for entry in self.abort_watches.values_mut() {
+      let cap = entry.slot_set.capacity();
+      if cap > 64 && entry.slot_set.len().saturating_mul(4) <= cap {
+        entry.slot_set.shrink_to_fit();
+      }
     }
   }
 }
@@ -236,10 +243,10 @@ impl<S> IdleSlotHandle<S> {
       ..
     } = &mut *table;
     if !aborted.is_empty() {
-      let mut inbox_mut = inbox.borrow_mut();
+      // Every aborted slot was already detached from its watcher when it was
+      // queued, so draining only translates slot keys into socket keys.
       for slot_key in aborted.drain(..) {
         if let Some(slot) = slot_slab.get(slot_key) {
-          inbox_mut.detach_watch(slot.abort_token.id(), slot_key);
           out.push(slot.key);
         }
       }

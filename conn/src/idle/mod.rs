@@ -107,6 +107,11 @@ impl<D: IdlePollDriver, S: IdleSession> Drop for IdleConnPool<D, S> {
     if let Some(id) = self.reclaim_id.take() {
       let _ = unregister_reclaim(id);
     }
+    // Cancel every live external abort watcher and drop its pending entries, so
+    // the watcher futures release their wake sender, shared inbox, and abort
+    // token. The slot table itself stays intact, keeping external read-only
+    // `IdleSlotHandle` clones usable after the pool is gone.
+    self.slot_handle.abort_inbox().borrow_mut().clear();
   }
 }
 

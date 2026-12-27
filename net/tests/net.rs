@@ -378,7 +378,9 @@ fn net_core_shares_pool_across_clone() {
   let copy = core.clone();
 
   // The driver and the pools share one allocation, so a handle is one pointer.
-  assert_eq!(size_of::<NetCore<MockDriver>>(), size_of::<usize>());
+  const {
+    assert!(size_of::<NetCore<MockDriver>>() == size_of::<usize>());
+  }
   assert!(Rc::ptr_eq(core.driver_rc(), copy.driver_rc()));
   assert!(Rc::ptr_eq(core.pool_rc(), copy.pool_rc()));
   assert!(!core.pool().is_local_init());
