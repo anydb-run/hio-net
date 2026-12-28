@@ -1,5 +1,8 @@
 //! Observable verification tests for `IdleParkReq.{idle_timeout_ms, tenant_id, deadline_ms}` in `hio_conn`.
 
+#[path = "idle/boundary.rs"]
+mod idle_boundary;
+
 use core::{mem::size_of, num::NonZeroU64, time::Duration};
 use std::{rc::Rc, thread};
 

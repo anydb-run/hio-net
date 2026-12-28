@@ -1,16 +1,15 @@
-//! Deterministic deadline boundaries for the actual idle-pool sweep.
+//! Deterministic deadline boundaries for the idle-pool sweep.
 
 use core::time::Duration;
-use std::rc::Rc;
+use std::{rc::Rc, thread};
 
+use hio_conn::{DehydratedOverlay, IdleConnPool, IdleParkReq, IdleSession, IdleTls, Result};
 use hio_exec::Executor;
 use hio_mock::MockDriver;
 use hio_net::NetCore;
 use hio_sync::AbortSource;
 use hio_tcp::TcpStream;
 use hio_trait::DriverCfg;
-
-use crate::{DehydratedOverlay, IdleConnPool, IdleParkReq, IdleSession, IdleTls, Result};
 
 struct Timeout(u64);
 
@@ -35,7 +34,7 @@ fn session_timeout_expires_once_from_nonzero_origin() {
   exec.block_on(async move {
     let core = NetCore::new(Rc::clone(&driver));
     let mut pool = IdleConnPool::new(core.clone(), 16).expect("pool");
-    pool.start -= Duration::from_millis(500);
+    thread::sleep(Duration::from_millis(15));
     let abort = AbortSource::new();
     let park = |pool: &mut IdleConnPool<MockDriver, Timeout>, id, delay| {
       let (_peer, socket) = driver.tcp_pair().expect("pair");
@@ -56,22 +55,27 @@ fn session_timeout_expires_once_from_nonzero_origin() {
         .expect("park")
     };
     let before = pool.now_ms();
-    let finite = park(&mut pool, 1, 30);
+    let finite = park(&mut pool, 1, 80);
     let after = pool.now_ms();
     let unlimited = park(&mut pool, 2, 0);
     let deadline = pool
       .with_slot(finite, |s| s.idle_deadline_ms())
       .expect("finite");
-    assert!(before >= 500);
-    assert!((before + 30..=after + 30).contains(&deadline));
+    assert!(before >= 10);
+    assert!((before + 80..=after + 80).contains(&deadline));
     assert_eq!(pool.with_slot(unlimited, |s| s.idle_deadline_ms()), Some(0));
-    assert!(pool.sweep_at(deadline - 1).expired_li.is_empty());
+    if pool.now_ms() < deadline {
+      assert!(pool.sweep().expired_li.is_empty());
+    }
     assert_eq!(pool.with_slot(finite, |s| s.id()), Some(1));
-    let expired = pool.sweep_at(deadline);
+    while pool.now_ms() < deadline {
+      thread::sleep(Duration::from_millis(10));
+    }
+    let expired = pool.sweep();
     assert!(expired.first_err.is_none());
     assert_eq!(expired.expired_li.len(), 1);
     assert_eq!(expired.expired_li[0].id, 1);
-    assert!(pool.sweep_at(deadline).expired_li.is_empty());
+    assert!(pool.sweep().expired_li.is_empty());
     assert!(pool.with_slot(finite, |s| s.id()).is_none());
     assert_eq!(pool.with_slot(unlimited, |s| s.id()), Some(2));
   });

@@ -148,7 +148,3 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     Some(id)
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/idle/boundary.rs"]
-mod boundary;
