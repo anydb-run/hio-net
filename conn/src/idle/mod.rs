@@ -443,6 +443,13 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     self.wheel.node_stat()
   }
 
+  /// Number of cold-overlay block compactions skipped due to allocation failure.
+  #[inline]
+  #[must_use]
+  pub fn compact_err_cnt(&self) -> u64 {
+    self.arena.compact_err_cnt()
+  }
+
   /// Arms one wheel node for `key` at its earliest live deadline.
   fn reschedule_key(&mut self, key: IdleKey) {
     let Some((deadline, old_pos)) =

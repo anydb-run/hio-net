@@ -145,6 +145,8 @@ pub(super) struct DeepArena {
   epoch: u64,
   /// Reusable copy buffer for compaction.
   scratch: Vec<u8>,
+  /// Number of block compaction passes skipped after an allocation failure.
+  compact_err_cnt: u64,
 }
 
 impl DeepArena {
@@ -155,7 +157,14 @@ impl DeepArena {
       open_li: Vec::new(),
       epoch: 0,
       scratch: Vec::new(),
+      compact_err_cnt: 0,
     }
+  }
+
+  /// Number of block compaction attempts skipped due to allocation failure.
+  #[inline]
+  pub(super) const fn compact_err_cnt(&self) -> u64 {
+    self.compact_err_cnt
   }
 
   /// Whether a sparse block or excess empty block waits for reclamation.
@@ -274,7 +283,12 @@ impl DeepArena {
       block.is_sparse()
     });
     if let Some(block_idx) = candidate {
-      moved = self.compact_block(block_idx).unwrap_or_default();
+      match self.compact_block(block_idx) {
+        Ok(list) => moved = list,
+        Err(_) => {
+          self.compact_err_cnt = self.compact_err_cnt.saturating_add(1);
+        }
+      }
     }
     let keep_empty = usize::from(self.block_li.iter().any(|block| block.live_cnt() > 0));
     let mut shared_empty = self
